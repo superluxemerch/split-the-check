@@ -48,12 +48,10 @@ Total
 
 
 def seed(page, state):
+    raw = json.dumps(state)
     page.add_init_script(
-        """([state, raw]) => {
-          sessionStorage.setItem('split-sw-reloaded-v4', '1');
-          localStorage.setItem('split-check-v1', raw);
-        }""",
-        [state, json.dumps(state)],
+        "sessionStorage.setItem('split-sw-reloaded-v4', '1');\n"
+        "localStorage.setItem('split-check-v1', " + json.dumps(raw) + ");"
     )
 
 
