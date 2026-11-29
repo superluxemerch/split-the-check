@@ -261,6 +261,15 @@
     return null;
   }
 
+  function optionalMoney(v) {
+    if (v == null || v === "") return null;
+    var n = Number(v);
+    if (!isFinite(n)) return null;
+    return money(n);
+  }
+
+  var APP_VERSION = 4;
+
   function migrateState(s) {
     if (!s || typeof s !== "object") return s;
     if (!Array.isArray(s.groups)) s.groups = [];
@@ -274,6 +283,38 @@
     if (s.selectedPersonId === undefined) s.selectedPersonId = null;
     if (s.receiptTotal === undefined) s.receiptTotal = null;
     if (s.printedTotal === undefined) s.printedTotal = null;
+
+    var ver = parseInt(s.appVersion, 10);
+    if (!isFinite(ver)) ver = 0;
+
+    if (ver < 4) {
+      // Keep items/people/groups/assignments. Re-run improved OCR on saved
+      // scan text if we never stored a printed total (v2/v3 gap).
+      var hasPrinted = optionalMoney(s.printedTotal) != null || optionalMoney(s.receiptTotal) != null;
+      if (!hasPrinted && s.ocrText) {
+        var parsed = parseReceipt(s.ocrText);
+        if (parsed.total != null) s.printedTotal = parsed.total;
+        if (parsed.foundTax && !(Number(s.tax) > 0)) s.tax = parsed.tax;
+        if (parsed.foundGrat) {
+          s.gratuityOnReceipt = true;
+          s.receiptGrat = parsed.gratuity || 0;
+        }
+        if (parsed.subtotal != null && s.receiptSubtotal == null) s.receiptSubtotal = parsed.subtotal;
+      }
+      var printed = optionalMoney(s.printedTotal) != null ? optionalMoney(s.printedTotal) : optionalMoney(s.receiptTotal);
+      if (printed != null) {
+        if (optionalMoney(s.receiptTotal) == null) s.receiptTotal = printed;
+        if (optionalMoney(s.printedTotal) == null) s.printedTotal = printed;
+        var itemSum = 0;
+        for (var ii = 0; ii < (s.items || []).length; ii++) itemSum += Number(s.items[ii].price) || 0;
+        if (printed > itemSum + (Number(s.tax) || 0) + 0.04) {
+          s.gratuityOnReceipt = true;
+          if (!s.receiptGrat) s.receiptGrat = money(printed - itemSum - (Number(s.tax) || 0));
+        }
+      }
+      s.appVersion = APP_VERSION;
+    }
+    if (s.appVersion == null) s.appVersion = APP_VERSION;
     return s;
   }
 
@@ -732,6 +773,7 @@
     smsHref: smsHref,
     expandAssignees: expandAssignees,
     migrateState: migrateState,
+    APP_VERSION: APP_VERSION,
     findById: findById
   };
 

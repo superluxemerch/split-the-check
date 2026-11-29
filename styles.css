@@ -556,3 +556,28 @@ details summary {
   font-size: 0.85rem;
   margin: 20px 0 0;
 }
+
+.app-header {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 0 0 14px;
+}
+.ver-label {
+  font-size: 1.5rem;
+  font-weight: 700;
+  color: #ffb74a;
+  letter-spacing: 0.02em;
+  min-width: 2.6em;
+}
+.btn-refresh {
+  flex: 1;
+  min-height: 56px;
+  margin: 0;
+  background: #ffffff;
+  color: #121212;
+  border: 3px solid #ffb74a;
+  font-size: 1.1rem;
+  font-weight: 700;
+}
+.btn-refresh:active { background: #ffb74a; }

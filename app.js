@@ -7,6 +7,8 @@
   var app = document.getElementById("app");
   var toastEl = document.getElementById("toast");
   var state = loadState() || defaultState();
+  if (state.appVersion !== 4) state.appVersion = 4;
+  try { localStorage.setItem(STORE, JSON.stringify(state)); } catch (e0) {}
 
   function uid(prefix) {
     return (prefix || "id") + Math.random().toString(36).slice(2, 9);
@@ -38,7 +40,8 @@
       selectedGroupId: null,
       selectedPersonId: null,
       receiptTotal: null,
-      printedTotal: null
+      printedTotal: null,
+      appVersion: 4
     };
   }
 
@@ -251,7 +254,11 @@
     ];
     var order = { start: 0, review: 1, assign: 2, totals: 3 };
     var cur = order[state.step] || 0;
-    return '<div class="steps">' + labels.map(function (l, i) {
+    return '<div class="app-header">' +
+      '<div class="ver-label">v4</div>' +
+      '<button type="button" class="btn btn-refresh" data-action="hard-refresh">Refresh / Update app</button>' +
+      "</div>" +
+      '<div class="steps">' + labels.map(function (l, i) {
       var cls = "step-tab" + (l[0] === state.step ? " on" : (i < cur ? " done" : ""));
       return '<button type="button" class="' + cls + '" data-action="goto" data-step="' + l[0] + '">' + l[1] + "</button>";
     }).join("") + "</div>";
@@ -305,7 +312,7 @@
       '<button type="button" class="btn" data-action="manual">Enter items by hand</button>' +
       (state.items.length ? '<button type="button" class="btn btn-ghost" data-action="goto" data-step="review">Resume this check</button>' : "") +
       '<button type="button" class="btn btn-danger" data-action="reset">Start over</button>' +
-      '<p class="ver">v3</p>';
+      '<p class="ver">v4</p>';
   }
 
   function renderProgress(pct, msg) {
@@ -907,6 +914,8 @@
     } else if (action === "dismiss-hint") {
       localStorage.setItem(HINT_KEY, "1");
       render();
+    } else if (action === "hard-refresh") {
+      hardRefresh();
     }
   });
 
@@ -935,8 +944,36 @@
     }
   });
 
+  function hardRefresh() {
+    var done = function () {
+      var url = location.origin + location.pathname + "?v=4";
+      if (location.hash) url += location.hash;
+      location.replace(url);
+    };
+    var tasks = [];
+    if (navigator.serviceWorker && navigator.serviceWorker.getRegistrations) {
+      tasks.push(navigator.serviceWorker.getRegistrations().then(function (regs) {
+        return Promise.all(regs.map(function (r) { return r.unregister(); }));
+      }));
+    }
+    if (window.caches && caches.keys) {
+      tasks.push(caches.keys().then(function (keys) {
+        return Promise.all(keys.map(function (k) { return caches.delete(k); }));
+      }));
+    }
+    Promise.all(tasks).then(done).catch(done);
+  }
+
   if (navigator.serviceWorker) {
-    navigator.serviceWorker.register("sw.js?v=3").catch(function () {});
+    var reloaded = false;
+    navigator.serviceWorker.addEventListener("controllerchange", function () {
+      if (reloaded) return;
+      if (sessionStorage.getItem("split-sw-reloaded-v4")) return;
+      sessionStorage.setItem("split-sw-reloaded-v4", "1");
+      reloaded = true;
+      location.reload();
+    });
+    navigator.serviceWorker.register("sw.js?v=4").catch(function () {});
   }
 
   window.addEventListener("hashchange", render);

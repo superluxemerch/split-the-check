@@ -494,5 +494,47 @@ const hrefPlus = P.smsHref("Hi", "+14802349247");
 assert(hrefPlus.indexOf("sms:+14802349247?&body=") === 0, "keeps leading plus: " + hrefPlus);
 
 
+
+console.log("\nv4 migration");
+
+const v2NoTotal = {
+  people: people(11),
+  groups: [
+    { id: "g-pitts", name: "Pitts", memberIds: ["p1", "p2", "p3", "p4"] },
+    { id: "g-behrends", name: "Behrends", memberIds: ["p5", "p6", "p7"] },
+    { id: "g-richardsons", name: "Richardsons", memberIds: ["p8", "p9", "p10", "p11"] }
+  ],
+  items: [
+    { id: "it1", name: "Pitts dishes", price: 145.20, qty: 1, assignedTo: ["g-pitts"] },
+    { id: "it2", name: "Behrends dishes", price: 95.40, qty: 1, assignedTo: ["g-behrends"] },
+    { id: "it3", name: "Richardsons dishes", price: 148.80, qty: 1, assignedTo: ["g-richardsons"] }
+  ],
+  tax: 0,
+  tipPercent: 20,
+  gratuityOnReceipt: false,
+  totalsView: "group",
+  step: "totals"
+};
+const m1 = P.migrateState(JSON.parse(JSON.stringify(v2NoTotal)));
+assert(m1.appVersion === 4, "migrated appVersion 4");
+assert(m1.items.length === 3 && m1.groups.length === 3 && m1.people.length === 11, "keeps items/people/groups");
+assert(m1.receiptTotal == null && m1.printedTotal == null, "no printed total to apply when state and OCR lack it");
+const splitV2 = P.computeSplit(m1);
+nearly(splitV2.grand, 467.28, "without a receipt total, 20% tip still applies after migration");
+
+const v2WithOcr = JSON.parse(JSON.stringify(v2NoTotal));
+v2WithOcr.ocrText = "House Burger 17.00\nSubtotal\n389.40\nGratuity 20%\n25.96\nTotal\n415.36\n";
+const m2 = P.migrateState(v2WithOcr);
+centsEqual(m2.receiptTotal, 415.36, "migration reapplies printed total from saved OCR");
+assert(m2.gratuityOnReceipt, "migration turns on gratuity-already-included");
+const splitOcr = P.computeSplit(m2);
+centsEqual(splitOcr.grand, 415.36, "migrated+OCR grand is 415.36, not 467.28");
+centsEqual(splitOcr.groups.find((g) => g.id === "g-pitts").total, 154.88, "migrated Pitts 154.88");
+centsEqual(splitOcr.groups.find((g) => g.id === "g-behrends").total, 101.76, "migrated Behrends 101.76");
+centsEqual(splitOcr.groups.find((g) => g.id === "g-richardsons").total, 158.72, "migrated Richardsons 158.72");
+const shareOcr = P.buildShareText(splitOcr, { view: "group", gratuityOnReceipt: true });
+assert(!/\bP\d+:/.test(shareOcr), "migrated share has no P-lines");
+
+
 console.log("\n" + passed + " passed, " + failed + " failed");
 process.exit(failed ? 1 : 0);
