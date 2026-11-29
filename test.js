@@ -229,5 +229,120 @@ assert(P.classifyName("Suggested Tip 20%") === "ignore", "classify suggested tip
 assert(P.classifyName("Sales Tax") === "tax", "classify tax");
 assert(P.classifyName("House Burger") === "item", "classify item");
 
+
+console.log("\nGroup math");
+
+const pitts = { id: "g-pitts", name: "Pitts", memberIds: ["p1", "p2", "p3", "p4"] };
+const smiths = { id: "g-smiths", name: "Smiths", memberIds: ["p5", "p6"] };
+
+// Item assigned to a group of 4 is split evenly among members
+const g1 = P.computeSplit({
+  items: [{ name: "Family pizza", price: 40, assignedTo: ["g-pitts"] }],
+  people: people(4),
+  groups: [pitts],
+  tax: 4,
+  tipPercent: 20
+});
+nearly(g1.subtotal, 40, "group item subtotal 40");
+nearly(g1.tip, 8, "20% of 40 = 8");
+nearly(g1.grand, 52, "grand 52");
+assert(g1.groups.length === 1, "one group row");
+assert(g1.groups[0].count === 4, "Pitts has 4 members");
+centsEqual(g1.groups[0].total, 52, "Pitts total is the whole check");
+const memberSum = g1.groups[0].members.reduce((s, m) => s + P.toCents(m.total), 0);
+assert(memberSum === P.toCents(g1.groups[0].total), "group sum = members (" + memberSum + " vs " + P.toCents(g1.groups[0].total) + ")");
+g1.people.forEach((p) => centsEqual(p.total, 13, p.name + " even share $13"));
+assert(
+  g1.people.reduce((s, p) => s + P.toCents(p.total), 0) + P.toCents(g1.unassigned.total) === P.toCents(g1.grand),
+  "group case people+unassigned == grand"
+);
+
+// Group items + one member's personal item; group total = sum of members
+const g2 = P.computeSplit({
+  items: [
+    { name: "Pitcher", price: 24, assignedTo: ["g-pitts"] },
+    { name: "Burger", price: 17, assignedTo: ["p1"] },
+    { name: "Salad", price: 16, assignedTo: ["p7"] }
+  ],
+  people: people(7),
+  groups: [pitts],
+  tax: 4.66,
+  tipPercent: 20
+});
+const p1 = g2.people.find((p) => p.id === "p1");
+const p7 = g2.people.find((p) => p.id === "p7");
+centsEqual(p1.itemTotal, 24 / 4 + 17, "P1 has 1/4 pitcher + burger");
+const pittsRow = g2.groups[0];
+const pittsMembers = pittsRow.members.reduce((s, m) => s + P.toCents(m.total), 0);
+assert(pittsMembers === P.toCents(pittsRow.total), "Pitts total = sum of 4 members");
+assert(g2.solos.some((s) => s.id === "p7"), "P7 is a solo");
+assert(!g2.solos.some((s) => s.id === "p1"), "P1 is not a solo");
+const g2sum = g2.people.reduce((s, p) => s + P.toCents(p.total), 0) + P.toCents(g2.unassigned.total);
+assert(g2sum === P.toCents(g2.grand), "mixed group+solo sums to grand");
+centsEqual(pittsRow.total + p7.total + g2.unassigned.total, g2.grand, "Pitts + P7 + unassigned = grand");
+
+// Two groups + one solo + unassigned, pennies included
+const g3 = P.computeSplit({
+  items: [
+    { name: "App", price: 10, assignedTo: ["g-pitts"] },
+    { name: "Tacos", price: 18, assignedTo: ["g-smiths"] },
+    { name: "Soda", price: 3, assignedTo: ["p7"] },
+    { name: "Mystery", price: 5, assignedTo: [] }
+  ],
+  people: people(7),
+  groups: [pitts, smiths],
+  tax: 0.01,
+  tipPercent: 20
+});
+nearly(g3.grand, 10 + 18 + 3 + 5 + 0.01 + (36 * 0.2), "two-group grand");
+const pitts3 = g3.groups.find((g) => g.id === "g-pitts");
+const smiths3 = g3.groups.find((g) => g.id === "g-smiths");
+assert(P.toCents(pitts3.members.reduce((s, m) => s + m.total, 0)) === P.toCents(pitts3.total), "Pitts pennies: group = members");
+assert(P.toCents(smiths3.members.reduce((s, m) => s + m.total, 0)) === P.toCents(smiths3.total), "Smiths pennies: group = members");
+const viewSum = P.toCents(pitts3.total) + P.toCents(smiths3.total) + P.toCents(g3.solos.find((s) => s.id === "p7").total) + P.toCents(g3.unassigned.total);
+assert(viewSum === P.toCents(g3.grand), "group view buckets sum to grand (" + viewSum + " vs " + P.toCents(g3.grand) + ")");
+
+// Assigning to a group AND a member of that group does not double-count
+const g4 = P.computeSplit({
+  items: [{ name: "Cake", price: 40, assignedTo: ["g-pitts", "p1"] }],
+  people: people(4),
+  groups: [pitts],
+  tax: 0,
+  tipPercent: 0
+});
+g4.people.forEach((p) => centsEqual(p.itemTotal, 10, p.name + " unique expand, no double-count"));
+
+// Empty group still receives credit
+const emptyG = { id: "g-empty", name: "Kims", memberIds: [] };
+const g5 = P.computeSplit({
+  items: [{ name: "Bottle", price: 50, assignedTo: ["g-empty"] }],
+  people: people(2),
+  groups: [emptyG],
+  tax: 5,
+  tipPercent: 20
+});
+centsEqual(g5.groups[0].total, 50 + 5 + 10, "empty group is credited $65");
+centsEqual(g5.people[0].total, 0, "people not charged for empty-group item");
+centsEqual(g5.groups[0].total + g5.unassigned.total + g5.people[0].total + g5.people[1].total, g5.grand, "empty group + people = grand");
+
+// Share text uses group labels
+const share = P.buildShareText(g1, { view: "group", tipPercent: 20 });
+assert(/Pitts \(4\): \$52\.00/.test(share), "share text 'Pitts (4): $52.00' got:\\n" + share);
+const sharePerson = P.buildShareText(g1, { view: "person", tipPercent: 20 });
+assert(/P1: \$13\.00/.test(sharePerson), "person view share still lists P1");
+assert(!/Pitts/.test(sharePerson), "person view share does not use group labels");
+
+// migrateState
+const old = { people: [{ id: "p1", name: "P1" }], items: [], tax: 0, tipPercent: 20 };
+const migrated = P.migrateState(old);
+assert(Array.isArray(migrated.groups) && migrated.groups.length === 0, "migrate adds groups []");
+assert(migrated.totalsView === "person", "migrate defaults view to person when no groups");
+const mid = P.migrateState({ people: [], groups: [{ id: "g1", name: "Pitts" }], items: [] });
+assert(Array.isArray(mid.groups[0].memberIds), "migrate fills memberIds");
+assert(mid.totalsView === "group", "migrate defaults view to group when groups exist");
+const kept = P.migrateState({ people: [], groups: [{ id: "g1", name: "Pitts", memberIds: ["p1"] }], totalsView: "person", items: [] });
+assert(kept.totalsView === "person", "migrate keeps an explicit person view");
+
+
 console.log("\n" + passed + " passed, " + failed + " failed");
 process.exit(failed ? 1 : 0);

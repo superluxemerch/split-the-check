@@ -193,12 +193,79 @@
     return adj;
   }
 
+
+  function findById(list, id) {
+    if (!list) return null;
+    for (var i = 0; i < list.length; i++) if (list[i].id === id) return list[i];
+    return null;
+  }
+
+  function migrateState(s) {
+    if (!s || typeof s !== "object") return s;
+    if (!Array.isArray(s.groups)) s.groups = [];
+    for (var i = 0; i < s.groups.length; i++) {
+      if (!s.groups[i].memberIds || !Array.isArray(s.groups[i].memberIds)) s.groups[i].memberIds = [];
+    }
+    if (s.totalsView !== "group" && s.totalsView !== "person") {
+      s.totalsView = s.groups.length ? "group" : "person";
+    }
+    if (s.selectedGroupId === undefined) s.selectedGroupId = null;
+    if (s.selectedPersonId === undefined) s.selectedPersonId = null;
+    return s;
+  }
+
+  /* Expand item assignees: group ids become their members (unique).
+     Empty groups are returned as their own buckets so the money isn't lost. */
+  function expandAssignees(assignedTo, people, groups) {
+    var peopleSet = {};
+    var i, id, g, k, mid;
+    for (i = 0; i < (people || []).length; i++) peopleSet[people[i].id] = true;
+    var personIds = [];
+    var personSeen = {};
+    var emptyGroups = [];
+    var emptySeen = {};
+    var unknown = [];
+    var ids = assignedTo || [];
+    for (i = 0; i < ids.length; i++) {
+      id = ids[i];
+      g = findById(groups, id);
+      if (g) {
+        var valid = [];
+        for (k = 0; k < (g.memberIds || []).length; k++) {
+          mid = g.memberIds[k];
+          if (peopleSet[mid]) valid.push(mid);
+        }
+        if (!valid.length) {
+          if (!emptySeen[g.id]) {
+            emptySeen[g.id] = true;
+            emptyGroups.push({ id: g.id, name: g.name });
+          }
+        } else {
+          for (k = 0; k < valid.length; k++) {
+            if (!personSeen[valid[k]]) {
+              personSeen[valid[k]] = true;
+              personIds.push(valid[k]);
+            }
+          }
+        }
+      } else if (peopleSet[id]) {
+        if (!personSeen[id]) {
+          personSeen[id] = true;
+          personIds.push(id);
+        }
+      } else {
+        unknown.push(id);
+      }
+    }
+    return { personIds: personIds, emptyGroups: emptyGroups, unknown: unknown };
+  }
+
   function computeSplit(state) {
     var items = state.items || [];
     var people = state.people || [];
     var taxAmt = money(Number(state.tax) || 0);
     var subtotal = 0;
-    var i, j, item, ids, share, r;
+    var i, j, item, share, r;
 
     for (i = 0; i < items.length; i++) subtotal += Number(items[i].price) || 0;
     subtotal = money(subtotal);
@@ -220,32 +287,47 @@
     var byId = {};
     for (i = 0; i < results.length; i++) byId[results[i].id] = results[i];
 
+    var groups = state.groups || [];
+    var emptyBoxes = {};
     var unassignedItems = 0;
     var unassignedLines = [];
 
     for (i = 0; i < items.length; i++) {
       item = items[i];
-      ids = item.assignedTo || [];
+      var exp = expandAssignees(item.assignedTo || [], people, groups);
       var price = Number(item.price) || 0;
-      if (!ids.length) {
+      var targetCount = exp.personIds.length + exp.emptyGroups.length;
+      if (!targetCount) {
         unassignedItems += price;
         unassignedLines.push({ name: item.name, price: price });
         continue;
       }
-      share = price / ids.length;
-      for (j = 0; j < ids.length; j++) {
-        r = byId[ids[j]];
+      share = price / targetCount;
+      var splitFlag = targetCount > 1;
+      for (j = 0; j < exp.personIds.length; j++) {
+        r = byId[exp.personIds[j]];
         if (r) {
           r.itemTotal += share;
           r.lines.push({
             name: item.name,
             share: share,
-            split: ids.length > 1,
-            among: ids.length
+            split: splitFlag,
+            among: targetCount
           });
         } else {
           unassignedItems += share;
         }
+      }
+      for (j = 0; j < exp.emptyGroups.length; j++) {
+        var eg = exp.emptyGroups[j];
+        if (!emptyBoxes[eg.id]) emptyBoxes[eg.id] = { id: eg.id, name: eg.name, itemTotal: 0, lines: [] };
+        emptyBoxes[eg.id].itemTotal += share;
+        emptyBoxes[eg.id].lines.push({
+          name: item.name,
+          share: share,
+          split: splitFlag,
+          among: targetCount
+        });
       }
     }
     unassignedItems = money(unassignedItems);
@@ -273,9 +355,28 @@
     var unTip = prorate(tip, unassignedItems);
     var unExact = unassignedItems + unTax + unTip;
 
+    var emptyBucketList = [];
+    Object.keys(emptyBoxes).forEach(function (gid) {
+      var box = emptyBoxes[gid];
+      var taxExact = prorate(taxAmt, box.itemTotal);
+      var tipExact = prorate(tip, box.itemTotal);
+      emptyBucketList.push({
+        id: box.id,
+        name: box.name,
+        lines: box.lines,
+        itemTotal: box.itemTotal,
+        taxExact: taxExact,
+        tipExact: tipExact,
+        totalExact: box.itemTotal + taxExact + tipExact
+      });
+    });
+
     var entries = buckets.map(function (b) {
       return { key: "p:" + b.id, exact: b.totalExact };
     });
+    for (i = 0; i < emptyBucketList.length; i++) {
+      entries.push({ key: "g:" + emptyBucketList[i].id, exact: emptyBucketList[i].totalExact });
+    }
     entries.push({ key: "unassigned", exact: unExact });
 
     var grandCents = toCents(grand);
@@ -307,12 +408,79 @@
     var unTipCents = toCents(unTip);
     unTipCents += unTotalCents - (unItemCents + unTaxCents + unTipCents);
 
+    var emptyOut = {};
+    for (i = 0; i < emptyBucketList.length; i++) {
+      var eb = emptyBucketList[i];
+      var eTotalCents = totalCentsMap["g:" + eb.id] || 0;
+      var eItemCents = toCents(eb.itemTotal);
+      var eTaxCents = toCents(eb.taxExact);
+      var eTipCents = toCents(eb.tipExact);
+      eTipCents += eTotalCents - (eItemCents + eTaxCents + eTipCents);
+      emptyOut[eb.id] = {
+        id: eb.id,
+        name: eb.name,
+        lines: eb.lines.map(function (ln) {
+          return { name: ln.name, share: money(ln.share), split: ln.split, among: ln.among };
+        }),
+        itemTotal: fromCents(eItemCents),
+        taxShare: fromCents(eTaxCents),
+        tipShare: fromCents(eTipCents),
+        total: fromCents(eTotalCents)
+      };
+    }
+
+    var peopleById = {};
+    for (i = 0; i < peopleOut.length; i++) peopleById[peopleOut[i].id] = peopleOut[i];
+    var inGroup = {};
+    var groupRows = [];
+    for (i = 0; i < groups.length; i++) {
+      var g = groups[i];
+      var members = [];
+      for (j = 0; j < (g.memberIds || []).length; j++) {
+        var mem = peopleById[g.memberIds[j]];
+        if (mem) {
+          members.push(mem);
+          inGroup[mem.id] = true;
+        }
+      }
+      var gItem = 0, gTax = 0, gTip = 0, gTotal = 0, gLines = [];
+      if (members.length) {
+        for (j = 0; j < members.length; j++) {
+          gItem += members[j].itemTotal;
+          gTax += members[j].taxShare;
+          gTip += members[j].tipShare;
+          gTotal += members[j].total;
+          for (var li = 0; li < members[j].lines.length; li++) gLines.push(members[j].lines[li]);
+        }
+      } else if (emptyOut[g.id]) {
+        gItem = emptyOut[g.id].itemTotal;
+        gTax = emptyOut[g.id].taxShare;
+        gTip = emptyOut[g.id].tipShare;
+        gTotal = emptyOut[g.id].total;
+        gLines = emptyOut[g.id].lines.slice();
+      }
+      groupRows.push({
+        id: g.id,
+        name: g.name,
+        count: members.length,
+        members: members,
+        lines: gLines,
+        itemTotal: money(gItem),
+        taxShare: money(gTax),
+        tipShare: money(gTip),
+        total: money(gTotal)
+      });
+    }
+    var solos = peopleOut.filter(function (p) { return !inGroup[p.id]; });
+
     return {
       subtotal: subtotal,
       tax: taxAmt,
       tip: tip,
       grand: grand,
       people: peopleOut,
+      groups: groupRows,
+      solos: solos,
       unassigned: {
         items: fromCents(unItemCents),
         taxShare: fromCents(unTaxCents),
@@ -334,10 +502,27 @@
     var lines = [];
     lines.push("Check split");
     lines.push("────────────");
-    for (var i = 0; i < split.people.length; i++) {
-      var p = split.people[i];
-      if (p.itemTotal === 0 && p.total === 0) continue;
-      lines.push(p.name + ": " + formatMoney(p.total));
+    var view = opts.view || "person";
+    var useGroups = view === "group" && split.groups && split.groups.length;
+    if (useGroups) {
+      for (var gi = 0; gi < split.groups.length; gi++) {
+        var gr = split.groups[gi];
+        if (gr.itemTotal === 0 && gr.total === 0) continue;
+        var glabel = gr.count ? gr.name + " (" + gr.count + ")" : gr.name;
+        lines.push(glabel + ": " + formatMoney(gr.total));
+      }
+      var solos = split.solos || [];
+      for (var si = 0; si < solos.length; si++) {
+        var sp = solos[si];
+        if (sp.itemTotal === 0 && sp.total === 0) continue;
+        lines.push(sp.name + ": " + formatMoney(sp.total));
+      }
+    } else {
+      for (var i = 0; i < (split.people || []).length; i++) {
+        var p = split.people[i];
+        if (p.itemTotal === 0 && p.total === 0) continue;
+        lines.push(p.name + ": " + formatMoney(p.total));
+      }
     }
     if (split.unassigned.total > 0) {
       lines.push("Unassigned: " + formatMoney(split.unassigned.total));
@@ -393,7 +578,10 @@
     formatMoney: formatMoney,
     buildShareText: buildShareText,
     largestRemainder: largestRemainder,
-    splitIntoUnits: splitIntoUnits
+    splitIntoUnits: splitIntoUnits,
+    expandAssignees: expandAssignees,
+    migrateState: migrateState,
+    findById: findById
   };
 
   if (typeof module !== "undefined" && module.exports) {

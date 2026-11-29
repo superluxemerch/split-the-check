@@ -32,7 +32,11 @@
       venmo: "",
       ocrText: "",
       receiptSubtotal: null,
-      selectedItemId: null
+      selectedItemId: null,
+      groups: [],
+      totalsView: "person",
+      selectedGroupId: null,
+      selectedPersonId: null
     };
   }
 
@@ -42,7 +46,7 @@
       if (!raw) return null;
       var s = JSON.parse(raw);
       if (!s || !s.people) return null;
-      return s;
+      return P.migrateState(s);
     } catch (e) {
       return null;
     }
@@ -95,20 +99,77 @@
     return id;
   }
 
+  function findGroup(id) {
+    return P.findById(state.groups || [], id);
+  }
+
+  function personGroup(personId) {
+    var groups = state.groups || [];
+    for (var i = 0; i < groups.length; i++) {
+      if ((groups[i].memberIds || []).indexOf(personId) !== -1) return groups[i];
+    }
+    return null;
+  }
+
+  function togglePersonInGroup(personId, groupId) {
+    var already = false;
+    var g = findGroup(groupId);
+    if (g && (g.memberIds || []).indexOf(personId) !== -1) already = true;
+    (state.groups || []).forEach(function (gr) {
+      gr.memberIds = (gr.memberIds || []).filter(function (x) { return x !== personId; });
+    });
+    if (!already && g) {
+      if (!g.memberIds) g.memberIds = [];
+      g.memberIds.push(personId);
+    }
+  }
+
+  function hasGroups() {
+    return (state.groups || []).length > 0;
+  }
+
+  function useGroupView() {
+    return hasGroups() && state.totalsView !== "person";
+  }
+
   function assignedLabel(item) {
     var ids = item.assignedTo || [];
-    if (!ids.length) return "Unassigned — tap, then tap names";
-    if (ids.length === state.people.length) return "Split across everyone";
-    return ids.map(personName).join(", ");
+    if (!ids.length) return "Unassigned — tap, then tap a group or a name";
+    var onlyPeople = true;
+    for (var i = 0; i < ids.length; i++) {
+      if (findGroup(ids[i])) { onlyPeople = false; break; }
+    }
+    if (onlyPeople && ids.length === state.people.length) return "Split across everyone";
+    return ids.map(function (id) {
+      var g = findGroup(id);
+      if (g) return g.name + " (" + (g.memberIds || []).length + ")";
+      return personName(id);
+    }).join(", ");
   }
 
   /* ---------- guest results view from URL hash ---------- */
+  function shareRows(split) {
+    if (useGroupView()) {
+      var rows = [];
+      (split.groups || []).forEach(function (g) {
+        if (g.total > 0 || g.itemTotal > 0) {
+          rows.push({ n: g.count ? g.name + " (" + g.count + ")" : g.name, t: g.total });
+        }
+      });
+      (split.solos || []).forEach(function (p) {
+        if (p.total > 0 || p.itemTotal > 0) rows.push({ n: p.name, t: p.total });
+      });
+      return rows;
+    }
+    return (split.people || []).filter(function (p) { return p.total > 0 || p.itemTotal > 0; }).map(function (p) {
+      return { n: p.name, t: p.total };
+    });
+  }
+
   function encodeResults(split) {
     var data = {
-      v: 1,
-      p: split.people.filter(function (p) { return p.total > 0; }).map(function (p) {
-        return { n: p.name, t: p.total };
-      }),
+      v: 2,
+      p: shareRows(split),
       u: split.unassigned.total > 0 ? split.unassigned.total : 0,
       s: split.subtotal,
       x: split.tax,
@@ -165,15 +226,37 @@
       /iPhone|iPad|iPod/.test(navigator.userAgent) &&
       !window.navigator.standalone;
     var people = state.people.map(function (p) {
-      return '<div class="person-edit">' +
+      var g = personGroup(p.id);
+      var on = state.selectedPersonId === p.id || (state.selectedGroupId && g && g.id === state.selectedGroupId);
+      var cls = "person-edit" + (g ? " in-group" : "") + (on ? " on" : "");
+      return '<div class="' + cls + '" data-action="select-person" data-id="' + esc(p.id) + '">' +
         '<input type="text" data-field="pname" data-id="' + esc(p.id) + '" value="' + esc(p.name) + '" aria-label="Name">' +
+        '<span class="gbadge">' + (g ? esc(g.name) : "Solo") + "</span>" +
         '<button type="button" class="rm" data-action="rm-person" data-id="' + esc(p.id) + '" aria-label="Remove">×</button>' +
         "</div>";
     }).join("");
+    var groupChips = (state.groups || []).map(function (g) {
+      var on = state.selectedGroupId === g.id;
+      return '<div class="group-chip' + (on ? " on" : "") + '" data-action="select-group" data-id="' + esc(g.id) + '">' +
+        '<input type="text" data-field="gname" data-id="' + esc(g.id) + '" value="' + esc(g.name) + '" aria-label="Group name">' +
+        '<span class="gcount">' + (g.memberIds || []).length + "</span>" +
+        '<button type="button" class="rm" data-action="rm-group" data-id="' + esc(g.id) + '" aria-label="Remove group">×</button>' +
+      "</div>";
+    }).join("");
+    var groupHint = state.selectedGroupId
+      ? "Tapping names for: " + (findGroup(state.selectedGroupId) || {}).name + ". Tap a name to add or ungroup."
+      : (state.selectedPersonId
+        ? "Tap a group to add " + personName(state.selectedPersonId) + "."
+        : "Create a group, tap it, then tap people to add them. Or tap a person, then a group.");
     return stepsNav() +
       "<h1>Split the check</h1>" +
       '<p class="sub">One bill, ' + state.people.length + " people, 20% tip. Snap the receipt or enter items by hand.</p>" +
       (ios ? '<div class="ios-hint">Add this to your Home Screen: tap the Share button, then <b style="color:#fff">Add to Home Screen</b>.<button type="button" data-action="dismiss-hint" aria-label="Dismiss">×</button></div>' : "") +
+      '<p class="lbl">Groups (optional)</p>' +
+      '<div class="group-row">' + groupChips +
+        '<button type="button" class="btn btn-ghost group-add" data-action="add-group">+ Group</button>' +
+      "</div>" +
+      '<p class="note">' + esc(groupHint) + "</p>" +
       '<p class="lbl">Who\'s here</p>' +
       '<div class="people-grid">' + people + "</div>" +
       '<button type="button" class="btn btn-ghost" data-action="add-person">+ Add a person</button>' +
@@ -260,13 +343,20 @@
     }).join("") || '<p class="note">Add items first.</p>';
 
     var selected = findItem(state.selectedItemId);
+    var assigned = (selected && selected.assignedTo) || [];
+    var groupChips = (state.groups || []).map(function (g) {
+      var on = assigned.indexOf(g.id) !== -1;
+      return '<button type="button" class="chip group' + (on ? " on" : "") + '" data-action="toggle-group" data-id="' + esc(g.id) + '">' +
+        esc(g.name) + " (" + (g.memberIds || []).length + ")</button>";
+    }).join("");
     var chips = state.people.map(function (p) {
-      var on = selected && (selected.assignedTo || []).indexOf(p.id) !== -1;
+      var on = assigned.indexOf(p.id) !== -1;
       return '<button type="button" class="chip' + (on ? " on" : "") + '" data-action="toggle-person" data-id="' + esc(p.id) + '">' + esc(p.name) + "</button>";
     }).join("");
 
     var bar = '<div class="people-bar">' +
-      '<div class="hint">' + (selected ? "Tapping names for: " + esc(selected.name) : "Tap an item, then tap who had it.") + "</div>" +
+      '<div class="hint">' + (selected ? "Tapping for: " + esc(selected.name) : "Tap an item, then tap a group or a name.") + "</div>" +
+      (groupChips ? '<div class="chips" style="margin-bottom:8px">' + groupChips + "</div>" : "") +
       '<div class="chips">' + chips + "</div>" +
     "</div>";
 
@@ -282,30 +372,71 @@
 
   function renderTotals() {
     var split = splitNow();
-    var cards = split.people.map(function (p) {
+    function venmoRequest(amount, label) {
+      var handle = (state.venmo || "").replace(/^@/, "").trim();
+      if (!handle || !(amount > 0)) return "";
+      var url = "https://venmo.com/?txn=charge&recipients=" + encodeURIComponent(handle) +
+        "&amount=" + encodeURIComponent(Number(amount).toFixed(2)) +
+        "&note=" + encodeURIComponent("Dinner — " + label);
+      return '<a class="btn btn-primary" style="margin-top:12px;text-decoration:none" href="' + esc(url) + '">Venmo request ' + P.formatMoney(amount) + "</a>";
+    }
+
+    function personCard(p, extraNote) {
       if (p.total === 0 && p.itemTotal === 0) {
         return '<div class="person-card"><h2>' + esc(p.name) + '</h2><p class="note">Nothing assigned.</p></div>';
       }
-      var lines = p.lines.map(function (ln) {
+      var lines = (p.lines || []).map(function (ln) {
         var tag = ln.split ? " (÷" + ln.among + ")" : "";
         return "<div><span>" + esc(ln.name) + tag + "</span><span>" + P.formatMoney(ln.share) + "</span></div>";
       }).join("");
-      var handle = (state.venmo || "").replace(/^@/, "").trim();
-      var requestUrl = handle
-        ? "https://venmo.com/?txn=charge&recipients=" + encodeURIComponent(handle) +
-          "&amount=" + encodeURIComponent(Number(p.total).toFixed(2)) +
-          "&note=" + encodeURIComponent("Dinner — " + p.name)
-        : null;
       return '<div class="person-card">' +
         "<h2>" + esc(p.name) + "</h2>" +
+        (extraNote ? '<p class="note">' + extraNote + "</p>" : "") +
         '<div class="lines">' + lines + "</div>" +
         '<div class="kv"><span class="muted">Items</span><span>' + P.formatMoney(p.itemTotal) + "</span></div>" +
         '<div class="kv"><span class="muted">Tax</span><span>' + P.formatMoney(p.taxShare) + "</span></div>" +
         '<div class="kv"><span class="muted">Tip</span><span>' + P.formatMoney(p.tipShare) + "</span></div>" +
         '<div class="grand">' + P.formatMoney(p.total) + "</div>" +
-        (requestUrl ? '<a class="btn btn-primary" style="margin-top:12px;text-decoration:none" href="' + esc(requestUrl) + '">Venmo request ' + P.formatMoney(p.total) + "</a>" : "") +
+        venmoRequest(p.total, p.name) +
       "</div>";
-    }).join("");
+    }
+
+    function groupCard(g) {
+      if (g.total === 0 && g.itemTotal === 0) {
+        return '<div class="person-card"><h2>' + esc(g.name) + (g.count ? " (" + g.count + ")" : "") +
+          '</h2><p class="note">Nothing assigned.</p></div>';
+      }
+      var memberLines = (g.members || []).map(function (m) {
+        return "<div><span>" + esc(m.name) + "</span><span>" + P.formatMoney(m.total) + "</span></div>";
+      }).join("");
+      var names = (g.members || []).map(function (m) { return m.name; }).join(", ");
+      var label = g.count ? g.name + " (" + g.count + ")" : g.name;
+      return '<div class="person-card group-card">' +
+        "<h2>" + esc(label) + "</h2>" +
+        (names ? '<p class="note">' + esc(names) + "</p>" : '<p class="note">No people in this group yet.</p>') +
+        (memberLines ? '<div class="lines">' + memberLines + "</div>" : "") +
+        '<div class="kv"><span class="muted">Items</span><span>' + P.formatMoney(g.itemTotal) + "</span></div>" +
+        '<div class="kv"><span class="muted">Tax</span><span>' + P.formatMoney(g.taxShare) + "</span></div>" +
+        '<div class="kv"><span class="muted">Tip</span><span>' + P.formatMoney(g.tipShare) + "</span></div>" +
+        '<div class="grand">' + P.formatMoney(g.total) + "</div>" +
+        venmoRequest(g.total, g.name) +
+      "</div>";
+    }
+
+    var cards;
+    if (useGroupView()) {
+      cards = (split.groups || []).map(groupCard).join("") +
+        (split.solos || []).map(function (p) { return personCard(p, "Not in a group"); }).join("");
+    } else {
+      cards = (split.people || []).map(function (p) { return personCard(p); }).join("");
+    }
+
+    var toggle = hasGroups()
+      ? '<div class="view-toggle">' +
+          '<button type="button" class="' + (useGroupView() ? "on" : "") + '" data-action="set-view" data-view="group">By group</button>' +
+          '<button type="button" class="' + (useGroupView() ? "" : "on") + '" data-action="set-view" data-view="person">By person</button>' +
+        "</div>"
+      : "";
 
     var un = "";
     if (split.unassigned.total > 0) {
@@ -320,6 +451,7 @@
 
     return stepsNav() +
       "<h1>Everyone's totals</h1>" +
+      toggle +
       '<div class="totals-card">' +
         '<div class="kv"><span class="muted">Subtotal</span><span>' + P.formatMoney(split.subtotal) + "</span></div>" +
         '<div class="kv"><span class="muted">Tax</span><span>' + P.formatMoney(split.tax) + "</span></div>" +
@@ -381,7 +513,11 @@
     else if (state.step === "totals") html = renderTotals();
     else html = renderStart();
     app.innerHTML = html;
-    document.body.style.paddingBottom = state.step === "assign" ? "160px" : "";
+    document.body.style.paddingBottom = "";
+    if (state.step === "assign") {
+      var bar = document.querySelector(".people-bar");
+      document.body.style.paddingBottom = ((bar ? bar.offsetHeight : 160) + 16) + "px";
+    }
   }
 
   function updateDerived() {
@@ -483,6 +619,8 @@
     var val = el.type === "checkbox" ? el.checked : el.value;
     if (field === "pname") {
       for (var i = 0; i < state.people.length; i++) if (state.people[i].id === id) state.people[i].name = val;
+    } else if (field === "gname") {
+      var g = findGroup(id); if (g) g.name = val;
     } else if (field === "iname") {
       var it = findItem(id); if (it) it.name = val;
     } else if (field === "iprice") {
@@ -516,7 +654,8 @@
     return P.buildShareText(splitNow(), {
       venmo: state.venmo ? ("@" + String(state.venmo).replace(/^@/, "")) : "",
       tipPercent: state.customTipAmount || state.gratuityOnReceipt ? null : state.tipPercent,
-      gratuityOnReceipt: state.gratuityOnReceipt
+      gratuityOnReceipt: state.gratuityOnReceipt,
+      view: useGroupView() ? "group" : "person"
     });
   }
 
@@ -572,9 +711,59 @@
     } else if (action === "rm-person") {
       if (state.people.length <= 1) { toast("Need at least one person"); return; }
       state.people = state.people.filter(function (p) { return p.id !== id; });
+      (state.groups || []).forEach(function (gr) {
+        gr.memberIds = (gr.memberIds || []).filter(function (x) { return x !== id; });
+      });
       state.items.forEach(function (it) {
         it.assignedTo = (it.assignedTo || []).filter(function (x) { return x !== id; });
       });
+      if (state.selectedPersonId === id) state.selectedPersonId = null;
+      save(); render();
+    } else if (action === "add-group") {
+      var gn = (state.groups || []).length + 1;
+      var nid = uid("g");
+      if (!state.groups) state.groups = [];
+      state.groups.push({ id: nid, name: "Group " + gn, memberIds: [] });
+      state.selectedGroupId = nid;
+      state.selectedPersonId = null;
+      if (state.groups.length === 1) state.totalsView = "group";
+      save(); render();
+    } else if (action === "rm-group") {
+      state.groups = (state.groups || []).filter(function (gr) { return gr.id !== id; });
+      state.items.forEach(function (it) {
+        it.assignedTo = (it.assignedTo || []).filter(function (x) { return x !== id; });
+      });
+      if (state.selectedGroupId === id) state.selectedGroupId = null;
+      if (!state.groups.length && state.totalsView === "group") state.totalsView = "person";
+      save(); render();
+    } else if (action === "select-group") {
+      if (e.target.closest("[data-action='rm-group']") || e.target.tagName === "INPUT") return;
+      if (state.selectedPersonId) {
+        togglePersonInGroup(state.selectedPersonId, id);
+        state.selectedGroupId = id;
+      } else {
+        state.selectedGroupId = state.selectedGroupId === id ? null : id;
+      }
+      save(); render();
+    } else if (action === "select-person") {
+      if (e.target.closest("[data-action='rm-person']") || e.target.tagName === "INPUT") return;
+      if (state.selectedGroupId) {
+        togglePersonInGroup(id, state.selectedGroupId);
+      } else {
+        state.selectedPersonId = state.selectedPersonId === id ? null : id;
+      }
+      save(); render();
+    } else if (action === "toggle-group") {
+      var curG = findItem(state.selectedItemId);
+      if (!curG) { toast("Tap an item first"); return; }
+      var setG = curG.assignedTo || [];
+      var idxG = setG.indexOf(id);
+      if (idxG === -1) setG.push(id);
+      else setG.splice(idxG, 1);
+      curG.assignedTo = setG;
+      save(); render();
+    } else if (action === "set-view") {
+      state.totalsView = t.getAttribute("data-view") === "person" ? "person" : "group";
       save(); render();
     } else if (action === "add-item") {
       state.items.push({ id: uid("it"), name: "", price: 0, qty: 1, assignedTo: [] });

@@ -412,3 +412,115 @@ details summary {
 }
 
 .guest .person-card { border-color: var(--amber); }
+
+.group-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 0 0 8px;
+  align-items: stretch;
+}
+.group-chip {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 52px;
+  padding: 4px 4px 4px 8px;
+  border: 2px solid var(--amber);
+  background: var(--bg3);
+  border-radius: 14px;
+  color: var(--text);
+}
+.group-chip.on {
+  background: var(--amber);
+  color: #121212;
+}
+.group-chip input {
+  width: 8.5ch;
+  min-height: 44px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: 600 1.05rem/1.2 Jost, sans-serif;
+  padding: 6px 4px;
+}
+.group-chip.on input { color: #121212; }
+.group-chip .gcount {
+  font-weight: 700;
+  font-size: 0.95rem;
+  min-width: 1.4em;
+  text-align: center;
+  opacity: 0.85;
+}
+.group-chip .rm {
+  width: 40px;
+  min-height: 40px;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  color: inherit;
+  font-size: 1.3rem;
+  cursor: pointer;
+}
+.group-add {
+  width: auto;
+  min-width: 120px;
+  margin: 0;
+  padding: 10px 16px;
+}
+.person-edit.in-group { outline: 2px solid var(--amber); }
+.person-edit.on {
+  box-shadow: 0 0 0 3px var(--amber-s);
+  outline: 2px solid var(--amber);
+}
+.person-edit .gbadge {
+  font-size: 0.78rem;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  color: var(--amber);
+  white-space: nowrap;
+  max-width: 7.5ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  padding-right: 2px;
+}
+.person-edit.on .gbadge, .group-chip.on .gcount { color: inherit; }
+.person-edit.on.in-group .gbadge { color: var(--amber); }
+
+.chip.group {
+  border-color: var(--amber);
+  background: var(--amber-s);
+}
+.chip.group.on {
+  background: var(--amber);
+  color: #121212;
+}
+
+.view-toggle {
+  display: flex;
+  gap: 8px;
+  margin: 0 0 16px;
+}
+.view-toggle button {
+  flex: 1;
+  min-height: 52px;
+  border: 2px solid var(--line);
+  background: var(--bg3);
+  color: var(--text);
+  border-radius: 12px;
+  font: 600 1.1rem/1 Jost, sans-serif;
+  cursor: pointer;
+}
+.view-toggle button.on {
+  background: var(--amber);
+  color: #121212;
+  border-color: var(--amber);
+}
+
+.person-card.group-card { border-color: var(--amber); }
+
+.people-bar {
+  max-height: 42vh;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+}
