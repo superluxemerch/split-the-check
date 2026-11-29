@@ -459,7 +459,7 @@ assert(/Burger  \$17\.00/.test(smsPerson), "sms has burger line");
 assert(/Pitcher IPA \(\u00f74\)  \$6\.00/.test(smsPerson) || /Pitcher IPA \(รท4\)  \$6\.00/.test(smsPerson), "sms has split fraction: " + smsPerson);
 assert(/Items: \$23\.00/.test(smsPerson), "sms items");
 assert(/Tax: \$0\.00/.test(smsPerson), "sms tax");
-assert(/Tip\/fees: \$1\.53/.test(smsPerson), "sms tip/fees");
+assert(/Tip: \$1\.53/.test(smsPerson), "sms tip");
 assert(/Total: \$24\.53/.test(smsPerson), "sms total");
 assert(/Venmo: https:\/\/venmo.com\//.test(smsPerson), "sms venmo link");
 
@@ -485,13 +485,22 @@ assert(/Pitts dishes \(\u00f74\)  \$145\.20/.test(smsGroup) || /Pitts dishes \(ร
 assert(/Total: \$154\.88/.test(smsGroup), "group sms total 154.88");
 assert(/Venmo: @jonpitt/.test(smsGroup), "group sms venmo handle");
 
-const href = P.smsHref("Pitts (4)\nTotal: $154.88", "");
-assert(href.indexOf("sms:?&body=") === 0, "ios-safe sms href without number: " + href);
-assert(href.indexOf(encodeURIComponent("Total: $154.88")) !== -1, "body is encoded");
-const hrefN = P.smsHref("Hi", "(480) 234-9247");
-assert(hrefN.indexOf("sms:4802349247?&body=") === 0, "sms href with cleaned number: " + hrefN);
-const hrefPlus = P.smsHref("Hi", "+14802349247");
-assert(hrefPlus.indexOf("sms:+14802349247?&body=") === 0, "keeps leading plus: " + hrefPlus);
+assert(P.normalizePhone("(480) 234-9247") === "+14802349247", "10-digit US -> E.164");
+assert(P.normalizePhone("14802349247") === "+14802349247", "11-digit 1... -> E.164");
+assert(P.normalizePhone("+14802349247") === "+14802349247", "keeps E.164 plus");
+assert(P.normalizePhone("+44 7700 900123") === "+447700900123", "keeps international plus");
+const iOS = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1";
+const android = "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Mobile Safari/537.36";
+const hrefIOS = P.smsHref("Pitts (4)\nTotal: $154.88", "(480) 234-9247", iOS);
+assert(hrefIOS.indexOf("sms:+14802349247&body=") === 0, "iOS href uses &body= and E.164: " + hrefIOS);
+assert(hrefIOS.indexOf("?") === -1, "iOS href has no ?: " + hrefIOS);
+assert(hrefIOS.indexOf(encodeURIComponent("Total: $154.88")) !== -1, "body is encoded");
+const hrefIOSEmpty = P.smsHref("Hi", "", iOS);
+assert(hrefIOSEmpty.indexOf("sms:&body=") === 0, "iOS href without number: " + hrefIOSEmpty);
+const hrefAnd = P.smsHref("Hi", "(480) 234-9247", android);
+assert(hrefAnd.indexOf("sms:+14802349247?body=") === 0, "Android href uses ?body=: " + hrefAnd);
+const hrefAndEmpty = P.smsHref("Hi", "", android);
+assert(hrefAndEmpty.indexOf("sms:?body=") === 0, "Android href without number: " + hrefAndEmpty);
 
 
 
@@ -516,7 +525,7 @@ const v2NoTotal = {
   step: "totals"
 };
 const m1 = P.migrateState(JSON.parse(JSON.stringify(v2NoTotal)));
-assert(m1.appVersion === 4, "migrated appVersion 4");
+assert(m1.appVersion === 5, "migrated appVersion 5");
 assert(m1.items.length === 3 && m1.groups.length === 3 && m1.people.length === 11, "keeps items/people/groups");
 assert(m1.receiptTotal == null && m1.printedTotal == null, "no printed total to apply when state and OCR lack it");
 const splitV2 = P.computeSplit(m1);
@@ -534,6 +543,130 @@ centsEqual(splitOcr.groups.find((g) => g.id === "g-behrends").total, 101.76, "mi
 centsEqual(splitOcr.groups.find((g) => g.id === "g-richardsons").total, 158.72, "migrated Richardsons 158.72");
 const shareOcr = P.buildShareText(splitOcr, { view: "group", gratuityOnReceipt: true });
 assert(!/\bP\d+:/.test(shareOcr), "migrated share has no P-lines");
+
+
+
+console.log("\nParser hardening");
+
+const mixed = `
+House Burger           17.00
+Cobb Salad             16.00
+Pitcher IPA            24.00
+Quesadilla             14.50
+2 Tacos                18.00
+Margarita              13.00
+Churros                 9.00
+Iced Tea                3.50
+Fries                   6.00
+Fries                   6.00
+Steak                  40.00
+Wine                   20.00
+Pasta                  22.00
+Soup                    8.00
+Appetizer              12.00
+Soda                    4.00
+Beer                    8.00
+Coffee                  4.00
+Pie                    11.00
+Tea                     3.00
+Subtotal              253.00
+Tax                     8.40
+Tip                    60.12
+Total                 321.52
+Visa XXXX 4242        321.52
+`;
+const hard = P.parseReceipt(mixed);
+assert(!hard.items.some((i) => /subtotal|tax|tip|total|visa/i.test(i.name)), "tip/tax/total/visa are not items: " + JSON.stringify(hard.items.map((i) => i.name)));
+nearly(hard.tax, 8.40, "parsed tax 8.40");
+nearly(hard.gratuity, 60.12, "parsed tip 60.12 as gratuity");
+nearly(hard.total, 321.52, "parsed total 321.52");
+nearly(hard.subtotal, 253.00, "parsed subtotal 253.00");
+nearly(hard.items.reduce((s, i) => s + i.price, 0), 253.00, "items match printed subtotal after dropping summary lines and consecutive dupes");
+assert(hard.foundGrat && hard.foundTax, "found tax and tip");
+
+// OCR typo / junk around a tip or tax line must not become an item
+const typo = `
+Burger                 20.00
+Salad                  15.00
+SUB T0TAL              35.00
+Sales Tax               3.00
+TlP                    7.00
+T0TAL                  45.00
+`;
+const typoP = P.parseReceipt(typo);
+assert(typoP.items.length === 2, "typo receipt has 2 food items, got " + typoP.items.length + " " + JSON.stringify(typoP.items));
+nearly(typoP.subtotal, 35, "OCR SUB T0TAL is a subtotal");
+nearly(typoP.tax, 3, "Sales Tax is tax");
+nearly(typoP.gratuity, 7, "TlP is a tip, not an item");
+nearly(typoP.total, 45, "T0TAL is the total");
+
+// A tip line that would previously be mistaken for an item (and a tax line too)
+const sneak = `
+Steak                  40.00
+Wine                   20.00
+Service                12.00
+Tax                     5.40
+Amount Due             77.40
+`;
+const sneakP = P.parseReceipt(sneak);
+assert(!sneakP.items.some((i) => /service|tax|amount|due/i.test(i.name)), "Service/Tax/Amount Due are not items");
+nearly(sneakP.gratuity, 12, "Service is gratuity");
+nearly(sneakP.tax, 5.40, "Tax line not an item");
+nearly(sneakP.items.reduce((s, i) => s + i.price, 0), 60, "items are only food");
+
+// If a garbled extra line slips through and printed subtotal exists, flag the gap
+const rec = P.reconcileItems(
+  [{ name: "Steak", price: 40 }, { name: "Wine", price: 20 }, { name: "Misc", price: 12 }],
+  { subtotal: 60, tax: 5.4, total: 77.4 }
+);
+assert(rec.mismatch, "reconcile flags item/subtotal gap");
+nearly(rec.gap, 12, "gap is 12");
+assert(rec.suspects.some((s) => s.name === "Misc"), "Misc is a suspect (equals the gap)");
+
+
+// v5 UI source checks: receipt photo, no forced camera capture, live SMS click
+const fs = require("fs");
+const path = require("path");
+const appSrc = fs.readFileSync(path.join(__dirname, "app.js"), "utf8");
+const htmlSrc = fs.readFileSync(path.join(__dirname, "index.html"), "utf8");
+const storeSrc = fs.readFileSync(path.join(__dirname, "receipt-store.js"), "utf8");
+const swSrc = fs.readFileSync(path.join(__dirname, "sw.js"), "utf8");
+const manSrc = fs.readFileSync(path.join(__dirname, "manifest.json"), "utf8");
+assert(!/capture\s*=\s*["']environment["']/.test(appSrc), "camera input does not force capture=environment");
+assert(!/capture\s*=/.test(appSrc), "no capture attribute on file inputs");
+assert(/accept=["']image\/\*["']/.test(appSrc), "file input accepts image/*");
+assert(appSrc.includes("View receipt"), "Review has View receipt");
+assert(appSrc.includes("Save to Photos"), "Save to Photos button");
+assert(appSrc.includes("Past checks"), "Past checks list");
+assert(appSrc.includes('data-action="send-sms"'), "Text uses live send-sms action");
+assert(appSrc.includes("ReceiptStore"), "app uses receipt store");
+assert(appSrc.includes("navigator.contacts"), "Contact Picker is wired up");
+assert(htmlSrc.includes("receipt-store.js"), "index loads receipt-store.js");
+assert(/content="5"/.test(htmlSrc), "html app-version is 5");
+assert(/parser\.js\?v=5/.test(htmlSrc) && /app\.js\?v=5/.test(htmlSrc), "assets cache-busted ?v=5");
+assert(storeSrc.includes("compressImage") && storeSrc.includes("1600"), "store compresses to ~1600px");
+assert(storeSrc.includes("navigator.share") && storeSrc.includes("files"), "share uses files for Save to Photos");
+assert(/VERSION = "v5"/.test(swSrc), "service worker is v5");
+assert(manSrc.includes("?v=5"), "manifest start_url is v5");
+
+const smsTip = P.buildSmsText({
+  name: "Ada",
+  lines: [{ name: "Burger", share: 10, among: 1 }],
+  itemTotal: 10,
+  taxShare: 1,
+  tipShare: 2,
+  total: 13
+}, {});
+assert(/Tax:/.test(smsTip) && /Tip:/.test(smsTip), "SMS lists Tax and Tip separately, got " + JSON.stringify(smsTip));
+assert(!/Tip\/fees/.test(smsTip), "SMS does not lump tip as fees");
+assert(!/Tip \/ fees/.test(appSrc), "totals UI does not say Tip / fees");
+
+// Review exposes the four printed-amount fields
+assert(appSrc.includes('data-field="receipt-sub"'), "Review has editable Subtotal");
+assert(appSrc.includes('data-field="tax"'), "Review has editable Tax");
+assert(appSrc.includes("Tip / Gratuity"), "Review has editable Tip/Gratuity");
+assert(appSrc.includes('data-field="receipt-total"'), "Review has editable Total");
+assert(appSrc.includes("Items add up to"), "item/subtotal mismatch warning copy is present");
 
 
 console.log("\n" + passed + " passed, " + failed + " failed");

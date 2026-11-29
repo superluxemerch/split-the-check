@@ -65,14 +65,16 @@
     n = n.replace(/[:#*\-]+/g, " ").replace(/\s+/g, " ").trim();
     // Common OCR confusions on receipt keywords
     n = n.replace(/t0tal/g, "total").replace(/tota1/g, "total").replace(/totai/g, "total").replace(/\btotl\b/g, "total");
-    n = n.replace(/gratulty/g, "gratuity").replace(/gratu1ty/g, "gratuity");
+    n = n.replace(/gratulty/g, "gratuity").replace(/gratu1ty/g, "gratuity").replace(/\btlp\b/g, "tip").replace(/\btyp\b/g, "tip");
+    n = n.replace(/5ub\s*tot/g, "sub tot").replace(/s[uv]b\s*tota1/g, "sub total").replace(/sub\s*tota1/g, "sub total");
     if (!n) return "ignore";
 
     if (/\b(suggested|tip\s*guide|grat(?:uity)?\s*guide|you\s*may|tip\s*options?|gratuity\s*guide)\b/.test(n)) return "ignore";
     // Tip-guide tables like "18% 20% 25%" — not an actual charge
     if ((n.match(/\d{1,2}\s*%/g) || []).length >= 2) return "ignore";
 
-    if (/^(visa|mc|mastercard|amex|american express|discover|credit|debit|cash|change|payment|paid|auth|approved|gift\s*card|mastercard)\b/.test(n)) return "ignore";
+    if (/^(visa|mc|mastercard|amex|american express|discover|credit(\s*card)?|debit|cash|change|payment|paid|auth(orization|\s*code)?|approved|gift\s*card|card)\b/.test(n)) return "ignore";
+    if (/\b(auth(orization|\s*code)?|card\s*(no|num|#)|acct\s*#)\b/.test(n)) return "ignore";
     if (/^(thank|thanks|server|table|guests?|party\s*(of|size)|opened|closed|copy|merchant|customer|invoice|check\s*#|chk|folio|room|tel|phone|www|http|address)\b/.test(n)) return "ignore";
     if (/^(tip\s*them|survey|feedback|wifi|password)\b/.test(n)) return "ignore";
 
@@ -83,8 +85,9 @@
       if (/\btip\b/.test(n) && !/grat|auto|added|included|service/.test(n) && /\d{1,2}\s*%/.test(n) && !/\d+[.,]\d{2}/.test(name)) return "ignore";
       return "gratuity";
     }
-    if (/^(sales\s*)?tax(\s*\d+(\.\d+)?\s*%)?$/.test(n) || /^(vat|gst|hst|pst)$/.test(n) || /^tax\s+/.test(n) || /\b(sales\s*tax|tax\s*amount)\b/.test(n)) return "tax";
+    if (/^(sales\s*)?tax(\s*\d+(\.\d+)?\s*%)?$/.test(n) || /^(vat|gst|hst|pst)$/.test(n) || /^tax(\s+\d|$)/.test(n) || /\b(sales\s*tax|tax\s*amount)\b/.test(n)) return "tax";
     if (/^(sub\s*total|subtotal|food(\s*(&|and)\s*bev(erage)?)?|merchandise|net\s*sales)$/.test(n) || /\bsub[\s\-]*total\b/.test(n)) return "subtotal";
+    if (/^\d{1,2}\s*%$/.test(n)) return "gratuity";
     if (/\b(grand\s*)?total\b/.test(n) && !/sub[\s\-]*total|subtotal/.test(n)) return "total";
     if (/\b(amount\s*(due|paid)|amt\s*due|balance(\s*due)?|order\s*total|check\s*total|to\s*pay|please\s*pay)\b/.test(n)) return "total";
 
@@ -206,14 +209,44 @@
         continue;
       }
       if (kind === "item" && parsed.price !== 0 && parsed.name) {
+        // Second-chance: never let a summary/tender line become an item,
+        // even if OCR added junk around the label.
+        if (looksLikeSummary(parsed.name)) {
+          var recovered = classifyName(parsed.name);
+          if (recovered === "item") {
+            if (/\b(service|grat|tip)\b/i.test(parsed.name)) recovered = "gratuity";
+            else recovered = "ignore";
+          }
+          rawLines[rawLines.length - 1].kind = recovered;
+          if (recovered === "tax" && parsed.price > 0) { tax += parsed.price; foundTax = true; }
+          else if (recovered === "gratuity" && parsed.price > 0) { gratuity += parsed.price; foundGrat = true; }
+          else if (recovered === "subtotal") subtotal = parsed.price;
+          else if (recovered === "total") total = parsed.price;
+          continue;
+        }
         var qn = parseQtyName(parsed.name);
+        var itemName = qn.qty > 1 ? qn.qty + " " + qn.name : qn.name;
+        var last = items.length ? items[items.length - 1] : null;
+        // Consecutive identical lines are almost always an OCR double-read.
+        if (last && last.name === itemName && last.price === money(parsed.price)) {
+          rawLines[rawLines.length - 1].kind = "duplicate";
+          continue;
+        }
         items.push({
-          name: qn.qty > 1 ? qn.qty + " " + qn.name : qn.name,
+          name: itemName,
           price: money(parsed.price),
           qty: qn.qty
         });
       }
     }
+
+    var rec = reconcileItems(items, {
+      subtotal: subtotal === null ? null : money(subtotal),
+      tax: money(tax),
+      gratuity: money(gratuity),
+      total: total === null ? null : money(total)
+    });
+    items = rec.items;
 
     return {
       items: items,
@@ -223,7 +256,82 @@
       total: total === null ? null : money(total),
       foundTax: foundTax,
       foundGrat: foundGrat,
-      rawLines: rawLines
+      rawLines: rawLines,
+      itemSum: rec.itemSum,
+      subtotalMismatch: rec.mismatch,
+      gap: rec.gap,
+      suspects: rec.suspects
+    };
+  }
+
+  function looksLikeSummary(name) {
+    var n = cleanLine(name).toLowerCase();
+    n = n.replace(/[:#*\-]+/g, " ").replace(/\s+/g, " ").trim();
+    n = n.replace(/t0tal/g, "total").replace(/tota1/g, "total").replace(/totai/g, "total");
+    n = n.replace(/gratulty/g, "gratuity").replace(/\btlp\b/g, "tip");
+    if (!n) return true;
+    if (classifyName(n) !== "item") return true;
+    return /\b(sub\s*total|subtotal|sales\s*tax|\btax\b|gratuity|\bgrat\b|\btip\b|service\s*(charge|fee|chg)?|\btotal\b|amount\s*due|amt\s*due|balance|\bvisa\b|mastercard|\bamex\b|discover|\bauth\b|\bcash\b|\bchange\b|gift\s*card|amount\s*paid)\b/.test(n);
+  }
+
+  function reconcileItems(items, totals) {
+    totals = totals || {};
+    var list = (items || []).slice();
+    var suspects = [];
+    var dropped = [];
+    var printedSub = totals.subtotal != null ? money(totals.subtotal) : null;
+    var printedTax = totals.tax != null ? money(totals.tax) : null;
+    var printedGrat = totals.gratuity != null ? money(totals.gratuity) : null;
+    var printedTotal = totals.total != null ? money(totals.total) : null;
+
+    function itemSumOf(arr) {
+      var s = 0;
+      for (var i = 0; i < arr.length; i++) s += Number(arr[i].price) || 0;
+      return money(s);
+    }
+
+    // Drop items that are clearly the tax / tip / total / subtotal line with a garbled name.
+    var kept = [];
+    for (var i = 0; i < list.length; i++) {
+      var it = list[i];
+      var price = money(it.price);
+      var reason = "";
+      if (printedTotal != null && Math.abs(price - printedTotal) < 0.02) reason = "matches printed total";
+      else if (printedSub != null && list.length > 1 && Math.abs(price - printedSub) < 0.02) reason = "matches printed subtotal";
+      else if (printedTax != null && printedTax > 0 && Math.abs(price - printedTax) < 0.02) reason = "matches tax";
+      else if (printedGrat != null && printedGrat > 0 && Math.abs(price - printedGrat) < 0.02) reason = "matches tip/gratuity";
+      else if (looksLikeSummary(it.name)) reason = "looks like a tax/tip/total line";
+      if (reason) {
+        dropped.push({ name: it.name, price: price, reason: reason });
+      } else {
+        kept.push(it);
+      }
+    }
+    list = kept;
+
+    var itemSum = itemSumOf(list);
+    var expectedSub = printedSub;
+    if (expectedSub == null && printedTotal != null && printedGrat != null) {
+      expectedSub = money(printedTotal - (printedTax || 0) - printedGrat);
+    }
+    var gap = expectedSub != null ? money(itemSum - expectedSub) : 0;
+    var mismatch = expectedSub != null && Math.abs(gap) > 0.04;
+
+    if (mismatch) {
+      for (i = 0; i < list.length; i++) {
+        if (Math.abs(money(list[i].price) - Math.abs(gap)) < 0.02) {
+          suspects.push({ name: list[i].name, price: money(list[i].price), reason: "equals the " + formatMoney(Math.abs(gap)) + " gap vs. the receipt subtotal" });
+        }
+      }
+    }
+    return {
+      items: list,
+      itemSum: itemSum,
+      expectedSubtotal: expectedSub,
+      gap: gap,
+      mismatch: mismatch,
+      suspects: suspects,
+      dropped: dropped
     };
   }
 
@@ -268,7 +376,7 @@
     return money(n);
   }
 
-  var APP_VERSION = 4;
+  var APP_VERSION = 5;
 
   function migrateState(s) {
     if (!s || typeof s !== "object") return s;
@@ -314,7 +422,7 @@
       }
       s.appVersion = APP_VERSION;
     }
-    if (s.appVersion == null) s.appVersion = APP_VERSION;
+    if (parseInt(s.appVersion, 10) < APP_VERSION || s.appVersion == null) s.appVersion = APP_VERSION;
     return s;
   }
 
@@ -383,22 +491,24 @@
 
     var receiptTotal = optionalMoney(state.receiptTotal);
     var printedTotal = optionalMoney(state.printedTotal);
+    var printedSub = optionalMoney(state.receiptSubtotal);
     var tip;
     var grand;
-    // A set receipt/printed total is the source of truth for the grand.
-    // Never add an extra 20% on top of it. The gap vs. item subtotal
-    // (tax + gratuity + fees) is prorated by item share.
-    if (receiptTotal != null) {
-      grand = receiptTotal;
-      tip = money(grand - subtotal - taxAmt);
-    } else if (state.gratuityOnReceipt) {
+    // Tax and tip stay separate. A set receipt total is the grand.
+    // Never add an extra 20% on top of a printed total.
+    if (state.gratuityOnReceipt) {
       tip = money(Number(state.receiptGrat) || 0);
-      grand = money(subtotal + taxAmt + tip);
     } else if (state.tipAmount != null && state.tipAmount !== "" && state.customTipAmount) {
       tip = money(Number(state.tipAmount) || 0);
-      grand = money(subtotal + taxAmt + tip);
+    } else if (receiptTotal != null) {
+      var base = printedSub != null ? printedSub : subtotal;
+      tip = money(receiptTotal - base - taxAmt);
     } else {
       tip = money(subtotal * (Number(state.tipPercent) || 0) / 100);
+    }
+    if (receiptTotal != null) {
+      grand = receiptTotal;
+    } else {
       grand = money(subtotal + taxAmt + tip);
     }
 
@@ -709,7 +819,7 @@
     if (itemLines.length) lines.push("");
     lines.push("Items: " + formatMoney(entity && entity.itemTotal));
     lines.push("Tax: " + formatMoney(entity && entity.taxShare));
-    lines.push("Tip/fees: " + formatMoney(entity && entity.tipShare));
+    lines.push("Tip: " + formatMoney(entity && entity.tipShare));
     lines.push("Total: " + formatMoney(entity && entity.total));
     if (opts.venmoUrl) {
       lines.push("");
@@ -721,10 +831,32 @@
     return lines.join("\n");
   }
 
-  function smsHref(body, phone) {
-    var num = String(phone || "").replace(/[^\d+]/g, "");
-    // iOS-safe composer: sms:?&body=  or  sms:<number>?&body=
-    return (num ? "sms:" + num : "sms:") + "?&body=" + encodeURIComponent(body || "");
+  function normalizePhone(phone) {
+    var raw = String(phone || "").trim();
+    if (!raw) return "";
+    var hasPlus = raw.charAt(0) === "+";
+    var digits = raw.replace(/\D/g, "");
+    if (!digits) return "";
+    if (hasPlus) return "+" + digits;
+    if (digits.length === 10) return "+1" + digits;
+    if (digits.length === 11 && digits.charAt(0) === "1") return "+1" + digits.slice(1);
+    return "+" + digits;
+  }
+
+  function isIosUserAgent(ua) {
+    var s = String(ua || (typeof navigator !== "undefined" && navigator.userAgent) || "");
+    return /iPhone|iPad|iPod/i.test(s);
+  }
+
+  function smsHref(body, phone, ua) {
+    var num = normalizePhone(phone);
+    var enc = encodeURIComponent(body || "");
+    // iOS Messages drops the number if we use ?&body= or ?body=.
+    // iOS: sms:+1XXXXXXXXXX&body=    Android: sms:+1XXXXXXXXXX?body=
+    if (isIosUserAgent(ua)) {
+      return (num ? "sms:" + num : "sms:") + "&body=" + enc;
+    }
+    return (num ? "sms:" + num : "sms:") + "?body=" + enc;
   }
 
   function splitIntoUnits(item) {
@@ -763,6 +895,10 @@
     trailingPrice: trailingPrice,
     extractPricedLine: extractPricedLine,
     normalizeReceiptLines: normalizeReceiptLines,
+    reconcileItems: reconcileItems,
+    looksLikeSummary: looksLikeSummary,
+    normalizePhone: normalizePhone,
+    isIosUserAgent: isIosUserAgent,
     computeSplit: computeSplit,
     formatMoney: formatMoney,
     buildShareText: buildShareText,

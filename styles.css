@@ -581,3 +581,112 @@ details summary {
   font-weight: 700;
 }
 .btn-refresh:active { background: #ffb74a; }
+
+.receipt-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin: 0 0 18px;
+}
+.btn-save-photo {
+  background: #ffffff;
+  color: #121212;
+  border: 3px solid #ffb74a;
+  font-size: 1.35rem;
+  font-weight: 700;
+  min-height: 64px;
+  letter-spacing: 0.02em;
+}
+.btn-save-photo:active { background: #ffb74a; }
+
+.review-money .big-field span {
+  font-size: 1.2rem;
+  font-weight: 700;
+  color: #fff;
+}
+.review-money .big-field input {
+  font-size: 1.7rem;
+  font-weight: 700;
+  min-height: 64px;
+  border-width: 3px;
+}
+
+.item.suspect {
+  border: 3px solid #ff6b6b;
+  background: #3a1010;
+  border-radius: 14px;
+  padding: 8px 8px 4px;
+}
+.suspect-note {
+  color: #ffb4b4;
+  font-size: 1.05rem;
+  font-weight: 600;
+  margin: 0 8px 10px;
+}
+
+.receipt-modal {
+  position: fixed;
+  inset: 0;
+  background: rgba(0,0,0,0.86);
+  z-index: 40;
+  overflow: auto;
+  padding: 24px 16px 40px;
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+}
+.receipt-modal-inner {
+  width: min(640px, 100%);
+  background: #1a1a1a;
+  border: 2px solid #ffb74a;
+  border-radius: 16px;
+  padding: 16px;
+}
+.receipt-modal-inner h2 { margin: 0 0 12px; }
+.receipt-modal-inner img {
+  width: 100%;
+  height: auto;
+  border-radius: 10px;
+  margin: 0 0 14px;
+  background: #000;
+}
+
+.past-list { margin: 0 0 16px; }
+.past-row {
+  display: flex;
+  gap: 8px;
+  align-items: stretch;
+  margin: 0 0 10px;
+}
+.past-open {
+  flex: 1;
+  text-align: left;
+  min-height: 64px;
+  font-size: 1.15rem;
+  font-weight: 600;
+  margin: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.photo-dot {
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: #ffb74a;
+  flex: 0 0 14px;
+}
+
+.phone-row {
+  display: flex;
+  gap: 8px;
+  align-items: stretch;
+}
+.phone-row .phone-input { flex: 1; }
+.contacts-btn {
+  flex: 0 0 auto;
+  margin: 0;
+  min-width: 7.5rem;
+  min-height: 56px;
+}

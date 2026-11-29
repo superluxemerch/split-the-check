@@ -7,8 +7,13 @@
   var app = document.getElementById("app");
   var toastEl = document.getElementById("toast");
   var state = loadState() || defaultState();
-  if (state.appVersion !== 4) state.appVersion = 4;
+  if (state.appVersion !== 5) state.appVersion = 5;
   try { localStorage.setItem(STORE, JSON.stringify(state)); } catch (e0) {}
+  var receiptBlob = null;
+  var pastChecks = [];
+  var photoUrl = null;
+  var showReceiptModal = false;
+  var snapTimer = null;
 
   function uid(prefix) {
     return (prefix || "id") + Math.random().toString(36).slice(2, 9);
@@ -41,7 +46,9 @@
       selectedPersonId: null,
       receiptTotal: null,
       printedTotal: null,
-      appVersion: 4
+      checkId: null,
+      hasReceiptPhoto: false,
+      appVersion: 5
     };
   }
 
@@ -61,6 +68,8 @@
     try {
       localStorage.setItem(STORE, JSON.stringify(state));
     } catch (e) {}
+    clearTimeout(snapTimer);
+    snapTimer = setTimeout(function () { snapshotCheck(); }, 450);
   }
 
   function esc(s) {
@@ -137,6 +146,105 @@
     return hasGroups() && state.totalsView !== "person";
   }
 
+  function ensureCheckId() {
+    if (!state.checkId) state.checkId = "chk" + Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+    return state.checkId;
+  }
+
+  function revokePhotoUrl() {
+    if (photoUrl) { try { URL.revokeObjectURL(photoUrl); } catch (e) {} photoUrl = null; }
+  }
+
+  function snapshotCheck() {
+    if (!window.ReceiptStore) return Promise.resolve();
+    if (!state.checkId && !receiptBlob) return Promise.resolve();
+    var id = ensureCheckId();
+    var split = splitNow();
+    var meta = {
+      label: (new Date()).toLocaleString() + " · " + P.formatMoney(split.grand),
+      grand: split.grand,
+      itemSum: itemsSubtotal(),
+      savedAt: Date.now(),
+      hasPhoto: !!receiptBlob,
+      state: JSON.parse(JSON.stringify(state))
+    };
+    state.hasReceiptPhoto = !!receiptBlob;
+    return ReceiptStore.saveReceipt(id, receiptBlob, meta).catch(function () {});
+  }
+
+  function loadPastChecks() {
+    if (!window.ReceiptStore) return;
+    ReceiptStore.listReceipts().then(function (list) {
+      pastChecks = list || [];
+      if (state.step === "start") render();
+    }).catch(function () {});
+  }
+
+  function itemMismatchHtml() {
+    var rec = P.reconcileItems(state.items || [], {
+      subtotal: state.receiptSubtotal,
+      tax: state.tax,
+      gratuity: state.receiptGrat,
+      total: state.receiptTotal
+    });
+    if (!rec.mismatch || rec.expectedSubtotal == null) return "";
+    var msg = "Items add up to " + P.formatMoney(rec.itemSum) +
+      ", but receipt subtotal is " + P.formatMoney(rec.expectedSubtotal) +
+      ". A tax, tip, or total line may have been scanned as an item.";
+    if (rec.suspects && rec.suspects.length) {
+      msg += " Check: " + rec.suspects.map(function (s) {
+        return s.name + " " + P.formatMoney(s.price);
+      }).join("; ") + ".";
+    }
+    if (rec.dropped && rec.dropped.length) {
+      msg += " Already pulled out: " + rec.dropped.map(function (s) {
+        return s.name + " " + P.formatMoney(s.price);
+      }).join("; ") + ".";
+    }
+    return '<div class="warn-loud">' + msg + "</div>";
+  }
+
+  function suspectSet() {
+    var rec = P.reconcileItems(state.items || [], {
+      subtotal: state.receiptSubtotal,
+      tax: state.tax,
+      gratuity: state.receiptGrat,
+      total: state.receiptTotal
+    });
+    var set = {};
+    (rec.suspects || []).forEach(function (s) {
+      set[s.name + "|" + Number(s.price).toFixed(2)] = true;
+    });
+    return set;
+  }
+
+  function canPickContacts() {
+    try { return !!(navigator.contacts && typeof navigator.contacts.select === "function"); }
+    catch (e) { return false; }
+  }
+
+  function receiptActionsHtml() {
+    if (!receiptBlob && !state.hasReceiptPhoto) return "";
+    return '<div class="receipt-actions">' +
+      '<button type="button" class="btn btn-primary" data-action="view-receipt">View receipt</button>' +
+      '<button type="button" class="btn btn-save-photo" data-action="save-to-photos">Save to Photos</button>' +
+    "</div>";
+  }
+
+  function receiptModalHtml() {
+    if (!photoUrl && receiptBlob) {
+      try { photoUrl = URL.createObjectURL(receiptBlob); } catch (e) {}
+    }
+    if (!photoUrl) return "";
+    return '<div class="receipt-modal" data-action="close-receipt">' +
+      '<div class="receipt-modal-inner" data-action="noop">' +
+        "<h2>Receipt</h2>" +
+        '<img alt="Receipt photo" src="' + esc(photoUrl) + '">' +
+        '<button type="button" class="btn btn-save-photo" data-action="save-to-photos">Save to Photos</button>' +
+        '<button type="button" class="btn" data-action="close-receipt">Close</button>' +
+      "</div></div>";
+  }
+
   function totalWarningHtml(split) {
     if (!split || !split.totalMismatch || split.printedTotal == null) return "";
     return '<div class="warn-loud">This split is ' + P.formatMoney(split.grand) +
@@ -157,14 +265,36 @@
       "&note=" + encodeURIComponent("Dinner" + (label ? " — " + label : ""));
   }
 
-  function textButton(entity, phone, kind) {
+  function smsEntity(kind, id, split) {
+    split = split || splitNow();
+    if (kind === "group") {
+      return (split.groups || []).filter(function (g) { return g.id === id; })[0] || null;
+    }
+    return (split.people || []).filter(function (p) { return p.id === id; })[0] ||
+      (split.solos || []).filter(function (p) { return p.id === id; })[0] || null;
+  }
+
+  function smsHrefFor(entity, phone) {
+    if (!entity) return P.smsHref("", phone || "", navigator.userAgent);
     var label = entity.count ? entity.name + " (" + entity.count + ")" : entity.name;
     var body = P.buildSmsText(entity, {
       venmoUrl: venmoPayUrl(entity.total, label) || "",
       venmo: state.venmo || ""
     });
-    var href = P.smsHref(body, phone || "");
-    return '<a class="btn btn-text" href="' + esc(href) + '">Text</a>';
+    return P.smsHref(body, phone || "", navigator.userAgent);
+  }
+
+  function textButton(entity, phone, kind) {
+    var href = smsHrefFor(entity, phone);
+    return '<a class="btn btn-text" data-action="send-sms" data-kind="' + esc(kind || "person") +
+      '" data-id="' + esc(entity.id) + '" href="' + esc(href) + '">Text</a>';
+  }
+
+  function refreshSmsHref(phoneInput) {
+    var card = phoneInput && phoneInput.closest(".person-card, .group-card");
+    var a = card && card.querySelector("a.btn-text[data-action='send-sms']");
+    if (!a) return;
+    a.setAttribute("href", smsHrefFor(smsEntity(a.getAttribute("data-kind"), a.getAttribute("data-id")), phoneInput.value));
   }
 
   function assignedLabel(item) {
@@ -255,13 +385,29 @@
     var order = { start: 0, review: 1, assign: 2, totals: 3 };
     var cur = order[state.step] || 0;
     return '<div class="app-header">' +
-      '<div class="ver-label">v4</div>' +
+      '<div class="ver-label">v5</div>' +
       '<button type="button" class="btn btn-refresh" data-action="hard-refresh">Refresh / Update app</button>' +
       "</div>" +
       '<div class="steps">' + labels.map(function (l, i) {
       var cls = "step-tab" + (l[0] === state.step ? " on" : (i < cur ? " done" : ""));
       return '<button type="button" class="' + cls + '" data-action="goto" data-step="' + l[0] + '">' + l[1] + "</button>";
     }).join("") + "</div>";
+  }
+
+  function pastChecksHtml() {
+    if (!pastChecks.length) return "";
+    return '<p class="lbl">Past checks</p><div class="past-list">' +
+      pastChecks.map(function (c) {
+        var when = c.savedAt ? new Date(c.savedAt).toLocaleString() : "Saved check";
+        var label = c.label || (when + (c.grand != null ? " · " + P.formatMoney(c.grand) : ""));
+        return '<div class="past-row">' +
+          '<button type="button" class="btn past-open" data-action="load-past" data-id="' + esc(c.id) + '">' +
+            esc(label) + (c.hasPhoto ? '<span class="photo-dot" title="Has receipt photo"></span>' : "") +
+          "</button>" +
+          '<button type="button" class="icon-btn" data-action="delete-past" data-id="' + esc(c.id) + '" aria-label="Delete saved check">×</button>' +
+        "</div>";
+      }).join("") +
+    "</div>";
   }
 
   function renderStart() {
@@ -303,16 +449,15 @@
       '<p class="lbl">Who\'s here</p>' +
       '<div class="people-grid">' + people + "</div>" +
       '<button type="button" class="btn btn-ghost" data-action="add-person">+ Add a person</button>' +
-      '<label class="btn btn-primary file-btn">Take photo of receipt' +
-        '<input type="file" accept="image/*" capture="environment" data-action="ocr-file">' +
-      "</label>" +
-      '<label class="btn file-btn">Choose a photo' +
+      '<label class="btn btn-primary file-btn">Take or choose a photo of the receipt' +
         '<input type="file" accept="image/*" data-action="ocr-file">' +
       "</label>" +
+      '<p class="note">On iPhone, you can take a new photo or pick one already in Photos so the original stays in your camera roll.</p>' +
       '<button type="button" class="btn" data-action="manual">Enter items by hand</button>' +
       (state.items.length ? '<button type="button" class="btn btn-ghost" data-action="goto" data-step="review">Resume this check</button>' : "") +
+      pastChecksHtml() +
       '<button type="button" class="btn btn-danger" data-action="reset">Start over</button>' +
-      '<p class="ver">v4</p>';
+      '<p class="ver">v5</p>';
   }
 
   function renderProgress(pct, msg) {
@@ -325,53 +470,63 @@
     var sub = itemsSubtotal();
     var split = splitNow();
     var warn = totalWarningHtml(split);
-    if (state.receiptSubtotal != null && Math.abs(state.receiptSubtotal - sub) > 0.04) {
-      warn += '<div class="warn">Items add up to ' + P.formatMoney(sub) +
-        ", but the receipt subtotal was " + P.formatMoney(state.receiptSubtotal) +
-        ". Fix any lines the scan missed before you assign.</div>";
-    }
+    var suspects = suspectSet();
     var items = state.items.map(function (it) {
       var splitBtn = (it.qty && it.qty >= 2)
         ? '<button type="button" class="btn tiny" data-action="split-units" data-id="' + esc(it.id) +
           '">Split into ' + it.qty + " units (" + P.formatMoney(it.price / it.qty) + " each)</button>"
         : "";
-      return '<div class="item">' +
+      var flagged = !!suspects[it.name + "|" + Number(it.price).toFixed(2)];
+      return '<div class="item' + (flagged ? " suspect" : "") + '">' +
         '<div class="item-row">' +
           '<input class="name" type="text" data-field="iname" data-id="' + esc(it.id) + '" value="' + esc(it.name) + '" aria-label="Item">' +
           '<input class="price" type="number" inputmode="decimal" step="0.01" data-field="iprice" data-id="' + esc(it.id) + '" value="' + moneyVal(it.price) + '" aria-label="Price">' +
           '<button type="button" class="icon-btn" data-action="rm-item" data-id="' + esc(it.id) + '" aria-label="Delete">×</button>' +
-        "</div>" + splitBtn +
+        "</div>" +
+        (flagged ? '<p class="suspect-note">This line may be a tip, tax, or total — not a food item.</p>' : "") +
+        splitBtn +
       "</div>";
     }).join("") || '<p class="note">No items yet. Add them below.</p>';
 
+    var tipExtra = "";
+    if (!(state.receiptTotal != null && state.receiptTotal !== "") && !state.gratuityOnReceipt) {
+      tipExtra = '<label class="toggle"><input type="checkbox" data-field="custom-tip"' + (state.customTipAmount ? " checked" : "") + ">Enter a tip amount instead of %</label>" +
+        (state.customTipAmount
+          ? '<label class="field big-field"><span>Tip amount</span><input type="number" inputmode="decimal" step="0.01" data-field="tip-amount" value="' + moneyVal(state.tipAmount) + '"></label>'
+          : '<label class="field big-field"><span>Tip %</span><input type="number" inputmode="decimal" step="0.5" data-field="tip-pct" value="' + esc(state.tipPercent) + '"></label>');
+    }
+
     return stepsNav() +
       "<h1>Review items</h1>" +
-      '<p class="sub">Fix anything the scan got wrong, then continue.</p>' +
+      '<p class="sub">Fix anything the scan got wrong, then continue. Tax and tip are edited separately below.</p>' +
+      receiptActionsHtml() +
       warn +
+      '<div id="item-mismatch">' + itemMismatchHtml() + "</div>" +
       items +
       '<button type="button" class="btn btn-ghost" data-action="add-item">+ Add an item</button>' +
-      '<div class="totals-card">' +
-        '<div class="kv"><span class="muted">Items</span><span class="money" id="sub-display">' + P.formatMoney(sub) + "</span></div>" +
-        '<label class="field"><span>Tax</span>' +
+      '<div class="totals-card review-money">' +
+        '<div class="kv"><span class="muted">Items (added up)</span><span class="money" id="sub-display">' + P.formatMoney(sub) + "</span></div>" +
+        '<label class="field big-field"><span>Subtotal</span>' +
+          '<input type="number" inputmode="decimal" step="0.01" data-field="receipt-sub" value="' +
+            (state.receiptSubtotal != null && state.receiptSubtotal !== "" ? moneyVal(state.receiptSubtotal) : "") +
+            '" placeholder="Printed subtotal">' +
+        "</label>" +
+        '<label class="field big-field"><span>Tax</span>' +
           '<input type="number" inputmode="decimal" step="0.01" data-field="tax" value="' + moneyVal(state.tax) + '">' +
         "</label>" +
-        '<label class="field"><span>Receipt total</span>' +
+        '<label class="field big-field"><span>Tip / Gratuity</span>' +
+          '<input type="number" inputmode="decimal" step="0.01" data-field="receipt-grat" value="' + moneyVal(state.receiptGrat) + '" placeholder="Printed tip">' +
+        "</label>" +
+        '<label class="field big-field"><span>Total</span>' +
           '<input type="number" inputmode="decimal" step="0.01" data-field="receipt-total" value="' +
             (state.receiptTotal != null && state.receiptTotal !== "" ? moneyVal(state.receiptTotal) : "") +
             '" placeholder="Printed total">' +
         "</label>" +
-        '<p class="note">If this is set, the split matches this amount. Tax + tip/fees make up the difference from the items. Do not add 20% if the check already includes gratuity.</p>' +
+        '<p class="note">If Total is set, the split uses that amount. Tax and Tip stay separate — they are not lumped together. Do not add 20% if the check already includes gratuity.</p>' +
         '<label class="toggle"><input type="checkbox" data-field="grat-on"' + (state.gratuityOnReceipt ? " checked" : "") + ">" +
           "Gratuity already on the receipt</label>" +
-        (state.receiptTotal != null && state.receiptTotal !== ""
-          ? ""
-          : (state.gratuityOnReceipt
-          ? '<label class="field"><span>Receipt gratuity</span><input type="number" inputmode="decimal" step="0.01" data-field="receipt-grat" value="' + moneyVal(state.receiptGrat) + '"></label>'
-          : '<label class="toggle"><input type="checkbox" data-field="custom-tip"' + (state.customTipAmount ? " checked" : "") + ">Enter a tip amount instead of %</label>" +
-            (state.customTipAmount
-              ? '<label class="field"><span>Tip amount</span><input type="number" inputmode="decimal" step="0.01" data-field="tip-amount" value="' + moneyVal(state.tipAmount) + '"></label>'
-              : '<label class="field"><span>Tip %</span><input type="number" inputmode="decimal" step="0.5" data-field="tip-pct" value="' + esc(state.tipPercent) + '"></label>'))) +
-        '<div class="kv"><span class="muted">Tip / fees</span><span class="money" id="tip-display">' + P.formatMoney(split.tip) + "</span></div>" +
+        tipExtra +
+        '<div class="kv"><span class="muted">Tip</span><span class="money" id="tip-display">' + P.formatMoney(split.tip) + "</span></div>" +
         '<div class="kv"><span>Grand total</span><span class="money" id="grand-display">' + P.formatMoney(split.grand) + "</span></div>" +
       "</div>" +
       (state.ocrText ? "<details><summary>Raw scan text</summary><div class=\"ocr-box\">" + esc(state.ocrText) + "</div></details>" : "") +
@@ -436,8 +591,12 @@
 
     function phoneField(field, id, phone) {
       return '<label class="field"><span>Phone (optional, for Text)</span>' +
-        '<input type="tel" inputmode="tel" autocomplete="tel" data-field="' + field +
-        '" data-id="' + esc(id) + '" value="' + esc(phone || "") + '" placeholder="4805551234"></label>';
+        '<div class="phone-row">' +
+        '<input class="phone-input" type="tel" inputmode="tel" autocomplete="tel" data-field="' + field +
+        '" data-id="' + esc(id) + '" value="' + esc(phone || "") + '" placeholder="4805551234">' +
+        (canPickContacts() ? '<button type="button" class="btn contacts-btn" data-action="pick-contact" data-field="' +
+          field + '" data-id="' + esc(id) + '">Contacts</button>' : "") +
+        "</div></label>";
     }
 
     function personCard(p, extraNote) {
@@ -455,10 +614,10 @@
         '<div class="lines">' + lines + "</div>" +
         '<div class="kv"><span class="muted">Items</span><span>' + P.formatMoney(p.itemTotal) + "</span></div>" +
         '<div class="kv"><span class="muted">Tax</span><span>' + P.formatMoney(p.taxShare) + "</span></div>" +
-        '<div class="kv"><span class="muted">Tip / fees</span><span>' + P.formatMoney(p.tipShare) + "</span></div>" +
+        '<div class="kv"><span class="muted">Tip</span><span>' + P.formatMoney(p.tipShare) + "</span></div>" +
         '<div class="grand">' + P.formatMoney(p.total) + "</div>" +
         phoneField("pphone", p.id, src.phone) +
-        textButton(p, src.phone) +
+        textButton(p, src.phone, "person") +
         venmoRequest(p.total, p.name) +
       "</div>";
     }
@@ -485,10 +644,10 @@
         (itemLines ? '<div class="lines">' + itemLines + "</div>" : "") +
         '<div class="kv"><span class="muted">Items</span><span>' + P.formatMoney(g.itemTotal) + "</span></div>" +
         '<div class="kv"><span class="muted">Tax</span><span>' + P.formatMoney(g.taxShare) + "</span></div>" +
-        '<div class="kv"><span class="muted">Tip / fees</span><span>' + P.formatMoney(g.tipShare) + "</span></div>" +
+        '<div class="kv"><span class="muted">Tip</span><span>' + P.formatMoney(g.tipShare) + "</span></div>" +
         '<div class="grand">' + P.formatMoney(g.total) + "</div>" +
         phoneField("gphone", g.id, src.phone) +
-        textButton(g, src.phone) +
+        textButton(g, src.phone, "group") +
         venmoRequest(g.total, g.name) +
       "</div>";
     }
@@ -588,6 +747,7 @@
     else if (state.step === "assign") html = renderAssign();
     else if (state.step === "totals") html = renderTotals();
     else html = renderStart();
+    if (showReceiptModal) html += receiptModalHtml();
     app.innerHTML = html;
     document.body.style.paddingBottom = "";
     if (state.step === "assign") {
@@ -606,6 +766,8 @@
       if (tip) tip.textContent = P.formatMoney(s.tip);
       if (grand) grand.textContent = P.formatMoney(s.grand);
     }
+    var mm = document.getElementById("item-mismatch");
+    if (mm) mm.innerHTML = itemMismatchHtml();
   }
 
   /* ---------- OCR ---------- */
@@ -667,15 +829,36 @@
     if (!state.items.length) toast("Couldn't read line items — add them by hand");
   }
 
+  async function keepReceiptPhoto(file) {
+    ensureCheckId();
+    state.hasReceiptPhoto = false;
+    if (!window.ReceiptStore) {
+      receiptBlob = file;
+      state.hasReceiptPhoto = !!file;
+      return;
+    }
+    try {
+      receiptBlob = await ReceiptStore.compressImage(file, 1600, 0.84);
+    } catch (e) {
+      receiptBlob = file;
+    }
+    revokePhotoUrl();
+    state.hasReceiptPhoto = !!receiptBlob;
+    await snapshotCheck();
+  }
+
   async function runOcr(file) {
     if (!file) return;
     if (typeof Tesseract === "undefined") {
       toast("Scanner didn't load — check your connection");
       return;
     }
+    state.checkId = null;
     state.step = "ocr";
-    app.innerHTML = renderProgress(0.02, "Opening photo…");
+    app.innerHTML = renderProgress(0.02, "Saving receipt photo…");
     try {
+      await keepReceiptPhoto(file);
+      app.innerHTML = renderProgress(0.04, "Opening photo…");
       var img = await loadImage(file);
       var canvas = downscale(img, 1600);
       app.innerHTML = renderProgress(0.05, "Reading the receipt…");
@@ -700,6 +883,120 @@
     }
   }
 
+  function withReceiptBlob(then, missing) {
+    if (receiptBlob) { then(receiptBlob); return; }
+    if (state.checkId && window.ReceiptStore) {
+      ReceiptStore.getReceiptBlob(state.checkId).then(function (blob) {
+        receiptBlob = blob || null;
+        state.hasReceiptPhoto = !!blob;
+        if (blob) then(blob);
+        else if (missing) missing();
+      }).catch(function () { if (missing) missing(); });
+    } else if (missing) missing();
+  }
+
+  function openReceiptModal() {
+    withReceiptBlob(function () {
+      showReceiptModal = true;
+      render();
+    }, function () { toast("No receipt photo saved for this check"); });
+  }
+
+  function saveToPhotos() {
+    withReceiptBlob(function (blob) {
+      if (!window.ReceiptStore) return;
+      var name = "receipt-" + (state.checkId || "check") + ".jpg";
+      ReceiptStore.shareOrDownload(blob, name).then(function () {
+        toast("Use Save Image in the share sheet, or the file was downloaded");
+      }).catch(function (err) {
+        if (err && err.name === "AbortError") return;
+        toast("Could not share the photo");
+      });
+    }, function () { toast("No receipt photo to save"); });
+  }
+
+  function sendSms(anchor) {
+    var kind = anchor.getAttribute("data-kind") || "person";
+    var id = anchor.getAttribute("data-id");
+    var card = anchor.closest(".person-card, .group-card");
+    var phoneInput = card && card.querySelector(".phone-input");
+    var phone = phoneInput ? phoneInput.value : "";
+    var src = kind === "group" ? findGroup(id) : findPerson(id);
+    if (!phone && src) phone = src.phone || "";
+    if (src) src.phone = phone;
+    save();
+    var entity = smsEntity(kind, id);
+    if (!entity) { toast("Nothing to text"); return; }
+    var href = smsHrefFor(entity, phone);
+    anchor.setAttribute("href", href);
+    window.location.href = href;
+  }
+
+  function pickContact(field, id) {
+    if (!canPickContacts()) { toast("Contacts not available in this browser"); return; }
+    navigator.contacts.select(["tel", "name"], { multiple: false }).then(function (contacts) {
+      var c = contacts && contacts[0];
+      var tel = c && c.tel && (Array.isArray(c.tel) ? c.tel[0] : c.tel);
+      if (tel && typeof tel === "object") tel = tel.value || "";
+      if (!tel) { toast("No phone on that contact"); return; }
+      if (field === "gphone") {
+        var g = findGroup(id); if (g) g.phone = String(tel);
+      } else {
+        var p = findPerson(id); if (p) p.phone = String(tel);
+      }
+      save(); render();
+    }).catch(function () {});
+  }
+
+  function openPastCheck(id) {
+    if (!window.ReceiptStore) return;
+    ReceiptStore.getMeta(id).then(function (meta) {
+      if (!meta || !meta.state) { toast("Could not open that check"); return; }
+      var next = typeof P.migrateState === "function"
+        ? P.migrateState(JSON.parse(JSON.stringify(meta.state)))
+        : meta.state;
+      state = next;
+      state.checkId = id;
+      if (state.step === "start" || state.step === "ocr") state.step = "review";
+      state.hasReceiptPhoto = !!meta.hasPhoto;
+      save();
+      revokePhotoUrl();
+      receiptBlob = null;
+      showReceiptModal = false;
+      return ReceiptStore.getReceiptBlob(id).then(function (blob) {
+        receiptBlob = blob || null;
+        state.hasReceiptPhoto = !!blob;
+        render();
+        toast("Loaded saved check");
+      });
+    }).catch(function () { toast("Could not open that check"); });
+  }
+
+  function deletePastCheck(id) {
+    if (!confirm("Delete this saved check and its receipt photo?")) return;
+    if (!window.ReceiptStore) return;
+    ReceiptStore.deleteReceipt(id).then(function () {
+      if (state.checkId === id) {
+        receiptBlob = null;
+        revokePhotoUrl();
+        state.hasReceiptPhoto = false;
+      }
+      pastChecks = pastChecks.filter(function (c) { return c.id !== id; });
+      loadPastChecks();
+      render();
+    }).catch(function () { toast("Could not delete that check"); });
+  }
+
+  function hydratePhoto() {
+    if (!window.ReceiptStore || !state.checkId) return;
+    ReceiptStore.getReceiptBlob(state.checkId).then(function (blob) {
+      if (!blob) return;
+      receiptBlob = blob;
+      state.hasReceiptPhoto = true;
+      if (state.step === "review" || state.step === "totals" || state.step === "assign") render();
+    }).catch(function () {});
+  }
+
   /* ---------- events ---------- */
   function onField(field, el, id) {
     var val = el.type === "checkbox" ? el.checked : el.value;
@@ -712,6 +1009,13 @@
     } else if (field === "iprice") {
       it = findItem(id); if (it) it.price = parseFloat(val) || 0;
       updateDerived();
+    } else if (field === "receipt-sub") {
+      if (val === "" || val == null) state.receiptSubtotal = null;
+      else {
+        var rs = parseFloat(val);
+        state.receiptSubtotal = isFinite(rs) ? rs : null;
+      }
+      updateDerived();
     } else if (field === "tax") {
       state.tax = parseFloat(val) || 0;
       updateDerived();
@@ -723,6 +1027,7 @@
       updateDerived();
     } else if (field === "receipt-grat") {
       state.receiptGrat = parseFloat(val) || 0;
+      if (state.receiptGrat > 0) state.gratuityOnReceipt = true;
       updateDerived();
     } else if (field === "receipt-total") {
       if (val === "" || val == null) state.receiptTotal = null;
@@ -734,9 +1039,11 @@
     } else if (field === "pphone") {
       var person = findPerson(id);
       if (person) person.phone = val;
+      refreshSmsHref(el);
     } else if (field === "gphone") {
       var grp = findGroup(id);
       if (grp) grp.phone = val;
+      refreshSmsHref(el);
     } else if (field === "venmo") {
       state.venmo = val;
     } else if (field === "grat-on") {
@@ -908,9 +1215,35 @@
       copyLink();
     } else if (action === "reset") {
       if (confirm("Clear this check and start over?")) {
+        revokePhotoUrl();
+        receiptBlob = null;
+        showReceiptModal = false;
         state = defaultState();
         save(); render();
       }
+    } else if (action === "view-receipt") {
+      openReceiptModal();
+    } else if (action === "close-receipt") {
+      showReceiptModal = false;
+      render();
+    } else if (action === "noop") {
+      e.stopPropagation();
+    } else if (action === "save-to-photos") {
+      e.preventDefault();
+      e.stopPropagation();
+      saveToPhotos();
+    } else if (action === "send-sms") {
+      e.preventDefault();
+      sendSms(t);
+    } else if (action === "pick-contact") {
+      e.preventDefault();
+      pickContact(t.getAttribute("data-field"), id);
+    } else if (action === "load-past") {
+      openPastCheck(id);
+    } else if (action === "delete-past") {
+      e.preventDefault();
+      e.stopPropagation();
+      deletePastCheck(id);
     } else if (action === "dismiss-hint") {
       localStorage.setItem(HINT_KEY, "1");
       render();
@@ -937,7 +1270,7 @@
     var field = el.getAttribute("data-field");
     if (field) {
       onField(field, el, el.getAttribute("data-id"));
-      if (field === "receipt-total") {
+      if (field === "receipt-total" || field === "receipt-sub" || field === "receipt-grat" || field === "tax") {
         save();
         render();
       }
@@ -946,7 +1279,7 @@
 
   function hardRefresh() {
     var done = function () {
-      var url = location.origin + location.pathname + "?v=4";
+      var url = location.origin + location.pathname + "?v=5";
       if (location.hash) url += location.hash;
       location.replace(url);
     };
@@ -968,14 +1301,16 @@
     var reloaded = false;
     navigator.serviceWorker.addEventListener("controllerchange", function () {
       if (reloaded) return;
-      if (sessionStorage.getItem("split-sw-reloaded-v4")) return;
-      sessionStorage.setItem("split-sw-reloaded-v4", "1");
+      if (sessionStorage.getItem("split-sw-reloaded-v5")) return;
+      sessionStorage.setItem("split-sw-reloaded-v5", "1");
       reloaded = true;
       location.reload();
     });
-    navigator.serviceWorker.register("sw.js?v=4").catch(function () {});
+    navigator.serviceWorker.register("sw.js?v=5").catch(function () {});
   }
 
   window.addEventListener("hashchange", render);
   render();
+  loadPastChecks();
+  hydratePhoto();
 })();

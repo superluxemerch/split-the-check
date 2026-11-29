@@ -1,4 +1,4 @@
-const VERSION = "v4";
+const VERSION = "v5";
 
 self.addEventListener("install", function (event) {
   self.skipWaiting();
