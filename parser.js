@@ -1,0 +1,404 @@
+/* Receipt parser + split math. Works in the browser and in Node. */
+(function (root) {
+  "use strict";
+
+  function money(n) {
+    if (!isFinite(n)) return 0;
+    return Math.round(n * 100) / 100;
+  }
+
+  function toCents(n) {
+    return Math.round((Number(n) || 0) * 100);
+  }
+
+  function fromCents(c) {
+    return (c || 0) / 100;
+  }
+
+  function cleanLine(s) {
+    return String(s || "")
+      .replace(/\t/g, " ")
+      .replace(/[|]/g, " ")
+      .replace(/[–—]/g, "-")
+      .replace(/\s+/g, " ")
+      .trim();
+  }
+
+  function parsePriceToken(raw) {
+    if (!raw) return null;
+    var t = String(raw).trim();
+    t = t.replace(/[\$€£¥]/g, "").replace(/\s+/g, "");
+    t = t.replace(/[^\d.,\-()]/g, "");
+    if (!t) return null;
+    var neg = /^\(.*\)$/.test(t) || t.indexOf("-") !== -1;
+    t = t.replace(/[()]/g, "").replace(/-/g, "");
+    if (!t) return null;
+    if (t.indexOf(",") !== -1 && t.indexOf(".") !== -1) {
+      if (t.lastIndexOf(",") > t.lastIndexOf(".")) {
+        t = t.replace(/\./g, "").replace(",", ".");
+      } else {
+        t = t.replace(/,/g, "");
+      }
+    } else if (t.indexOf(",") !== -1 && /\d,\d{2}$/.test(t)) {
+      t = t.replace(",", ".");
+    } else {
+      t = t.replace(/,/g, "");
+    }
+    var n = parseFloat(t);
+    if (!isFinite(n)) return null;
+    if (n > 9999) return null;
+    return neg ? -n : n;
+  }
+
+  function trailingPrice(line) {
+    var s = cleanLine(line);
+    var m = s.match(/(-?\$?\s*\d{1,4}(?:[,.]\d{3})*[,.]\d{2}|-?\$?\s*\d{1,4}\.\d{2}|\(\s*\$?\s*\d+[.,]\d{2}\s*\))\s*%?\s*$/);
+    if (!m) return null;
+    var price = parsePriceToken(m[1]);
+    if (price === null) return null;
+    var name = cleanLine(s.slice(0, s.length - m[0].length).replace(/[\.\-:]+\s*$/, ""));
+    return { name: name, price: price, raw: s };
+  }
+
+  function classifyName(name) {
+    var n = cleanLine(name).toLowerCase();
+    n = n.replace(/[:#*\-]+/g, " ").replace(/\s+/g, " ").trim();
+    if (!n) return "ignore";
+
+    if (/\b(suggested|tip\s*guide|grat(?:uity)?\s*guide|you\s*may)\b/.test(n)) return "ignore";
+    if (/\b\d{1,2}\s*%\b/.test(n) && /\b(tip|grat)\b/.test(n) && !/auto|included|added/.test(n)) return "ignore";
+
+    if (/^(visa|mc|mastercard|amex|american express|discover|credit|debit|cash|change|payment|paid|auth|approved|gift\s*card|mastercard)\b/.test(n)) return "ignore";
+    if (/^(thank|thanks|server|table|guests?|party\s*(of|size)|opened|closed|copy|merchant|customer|invoice|check\s*#|chk|folio|room|tel|phone|www|http|address)\b/.test(n)) return "ignore";
+    if (/^(tip\s*them|survey|feedback|wifi|password)\b/.test(n)) return "ignore";
+
+    if (/\b(auto[\s\-]*grat(?:uity)?|gratuity|service\s*(charge|fee)|service\s*included|tip\s*(added|included)?)\b/.test(n)) {
+      if (/suggested/.test(n)) return "ignore";
+      return "gratuity";
+    }
+    if (/^(sales\s*)?tax(\s*\d+(\.\d+)?\s*%)?$/.test(n) || /^(vat|gst|hst|pst)$/.test(n) || /^tax\s+/.test(n)) return "tax";
+    if (/^(sub\s*total|subtotal|food(\s*(&|and)\s*bev(erage)?)?|merchandise|net\s*sales)$/.test(n) || /\bsub[\s\-]*total\b/.test(n)) return "subtotal";
+    if (/^(grand\s*)?total$|^amount\s*(due|paid)$|^balance(\s*due)?$|^order\s*total$|^check\s*total$|^to\s*pay$|^please\s*pay$/.test(n)) return "total";
+
+    return "item";
+  }
+
+  function parseQtyName(name) {
+    var n = cleanLine(name);
+    var m = n.match(/^(\d{1,2})\s*[xX×]\s+(.+)$/);
+    if (m) return { qty: parseInt(m[1], 10), name: cleanLine(m[2]) };
+    m = n.match(/^(\d{1,2})\s+([A-Za-z].+)$/);
+    if (m) {
+      var q = parseInt(m[1], 10);
+      if (q >= 2 && q <= 20) return { qty: q, name: cleanLine(m[2]) };
+    }
+    return { qty: 1, name: n };
+  }
+
+  function parseReceipt(text) {
+    var lines = String(text || "").split(/\r?\n/);
+    var items = [];
+    var tax = 0;
+    var gratuity = 0;
+    var subtotal = null;
+    var total = null;
+    var foundTax = false;
+    var foundGrat = false;
+    var rawLines = [];
+
+    for (var i = 0; i < lines.length; i++) {
+      var raw = lines[i];
+      var line = cleanLine(raw);
+      if (!line) continue;
+      if (/^[\-=*_~.]{3,}$/.test(line)) continue;
+
+      var parsed = trailingPrice(line);
+      if (!parsed) {
+        rawLines.push({ line: line, kind: "text" });
+        continue;
+      }
+
+      var kind = classifyName(parsed.name);
+      rawLines.push({ line: line, kind: kind, name: parsed.name, price: parsed.price });
+
+      if (kind === "ignore") continue;
+      if (kind === "tax") {
+        if (parsed.price > 0) {
+          tax += parsed.price;
+          foundTax = true;
+        }
+        continue;
+      }
+      if (kind === "gratuity") {
+        if (parsed.price > 0) {
+          gratuity += parsed.price;
+          foundGrat = true;
+        }
+        continue;
+      }
+      if (kind === "subtotal") {
+        subtotal = parsed.price;
+        continue;
+      }
+      if (kind === "total") {
+        total = parsed.price;
+        continue;
+      }
+      if (kind === "item" && parsed.price !== 0 && parsed.name) {
+        var qn = parseQtyName(parsed.name);
+        items.push({
+          name: qn.qty > 1 ? qn.qty + " " + qn.name : qn.name,
+          price: money(parsed.price),
+          qty: qn.qty
+        });
+      }
+    }
+
+    return {
+      items: items,
+      tax: money(tax),
+      gratuity: money(gratuity),
+      subtotal: subtotal === null ? null : money(subtotal),
+      total: total === null ? null : money(total),
+      foundTax: foundTax,
+      foundGrat: foundGrat,
+      rawLines: rawLines
+    };
+  }
+
+  function largestRemainder(entries, targetCents) {
+    var rows = entries.map(function (e) {
+      var cents = (e.exact || 0) * 100;
+      var floor = Math.floor(cents + 1e-8);
+      return { key: e.key, floor: floor, rem: cents - floor };
+    });
+    var sum = 0;
+    for (var i = 0; i < rows.length; i++) sum += rows[i].floor;
+    var need = targetCents - sum;
+    var desc = rows.slice().sort(function (a, b) { return b.rem - a.rem || a.key.localeCompare(b.key); });
+    var adj = {};
+    for (i = 0; i < rows.length; i++) adj[rows[i].key] = rows[i].floor;
+    if (need > 0) {
+      for (i = 0; i < need; i++) adj[desc[i % desc.length].key] += 1;
+    } else if (need < 0) {
+      var asc = rows.slice().sort(function (a, b) { return a.rem - b.rem || a.key.localeCompare(b.key); });
+      var left = -need;
+      for (i = 0; i < asc.length && left > 0; i++) {
+        if (adj[asc[i].key] > 0) {
+          adj[asc[i].key] -= 1;
+          left--;
+        }
+      }
+    }
+    return adj;
+  }
+
+  function computeSplit(state) {
+    var items = state.items || [];
+    var people = state.people || [];
+    var taxAmt = money(Number(state.tax) || 0);
+    var subtotal = 0;
+    var i, j, item, ids, share, r;
+
+    for (i = 0; i < items.length; i++) subtotal += Number(items[i].price) || 0;
+    subtotal = money(subtotal);
+
+    var tip;
+    if (state.gratuityOnReceipt) {
+      tip = money(Number(state.receiptGrat) || 0);
+    } else if (state.tipAmount != null && state.tipAmount !== "" && state.customTipAmount) {
+      tip = money(Number(state.tipAmount) || 0);
+    } else {
+      tip = money(subtotal * (Number(state.tipPercent) || 0) / 100);
+    }
+
+    var grand = money(subtotal + taxAmt + tip);
+
+    var results = people.map(function (p) {
+      return { id: p.id, name: p.name, itemTotal: 0, lines: [] };
+    });
+    var byId = {};
+    for (i = 0; i < results.length; i++) byId[results[i].id] = results[i];
+
+    var unassignedItems = 0;
+    var unassignedLines = [];
+
+    for (i = 0; i < items.length; i++) {
+      item = items[i];
+      ids = item.assignedTo || [];
+      var price = Number(item.price) || 0;
+      if (!ids.length) {
+        unassignedItems += price;
+        unassignedLines.push({ name: item.name, price: price });
+        continue;
+      }
+      share = price / ids.length;
+      for (j = 0; j < ids.length; j++) {
+        r = byId[ids[j]];
+        if (r) {
+          r.itemTotal += share;
+          r.lines.push({
+            name: item.name,
+            share: share,
+            split: ids.length > 1,
+            among: ids.length
+          });
+        } else {
+          unassignedItems += share;
+        }
+      }
+    }
+    unassignedItems = money(unassignedItems);
+
+    function prorate(amount, base) {
+      if (subtotal <= 0) return 0;
+      return (base / subtotal) * amount;
+    }
+
+    var buckets = results.map(function (p) {
+      var taxExact = prorate(taxAmt, p.itemTotal);
+      var tipExact = prorate(tip, p.itemTotal);
+      return {
+        id: p.id,
+        name: p.name,
+        lines: p.lines,
+        itemTotal: p.itemTotal,
+        taxExact: taxExact,
+        tipExact: tipExact,
+        totalExact: p.itemTotal + taxExact + tipExact
+      };
+    });
+
+    var unTax = prorate(taxAmt, unassignedItems);
+    var unTip = prorate(tip, unassignedItems);
+    var unExact = unassignedItems + unTax + unTip;
+
+    var entries = buckets.map(function (b) {
+      return { key: "p:" + b.id, exact: b.totalExact };
+    });
+    entries.push({ key: "unassigned", exact: unExact });
+
+    var grandCents = toCents(grand);
+    var totalCentsMap = largestRemainder(entries, grandCents);
+
+    var peopleOut = buckets.map(function (b) {
+      var totalCents = totalCentsMap["p:" + b.id] || 0;
+      var itemCents = toCents(b.itemTotal);
+      var taxCents = toCents(b.taxExact);
+      var tipCents = toCents(b.tipExact);
+      var raw = itemCents + taxCents + tipCents;
+      tipCents += totalCents - raw;
+      return {
+        id: b.id,
+        name: b.name,
+        lines: b.lines.map(function (ln) {
+          return { name: ln.name, share: money(ln.share), split: ln.split, among: ln.among };
+        }),
+        itemTotal: fromCents(itemCents),
+        taxShare: fromCents(taxCents),
+        tipShare: fromCents(tipCents),
+        total: fromCents(totalCents)
+      };
+    });
+
+    var unTotalCents = totalCentsMap.unassigned || 0;
+    var unItemCents = toCents(unassignedItems);
+    var unTaxCents = toCents(unTax);
+    var unTipCents = toCents(unTip);
+    unTipCents += unTotalCents - (unItemCents + unTaxCents + unTipCents);
+
+    return {
+      subtotal: subtotal,
+      tax: taxAmt,
+      tip: tip,
+      grand: grand,
+      people: peopleOut,
+      unassigned: {
+        items: fromCents(unItemCents),
+        taxShare: fromCents(unTaxCents),
+        tipShare: fromCents(unTipCents),
+        total: fromCents(unTotalCents),
+        lines: unassignedLines
+      }
+    };
+  }
+
+  function formatMoney(n) {
+    var v = money(n);
+    var sign = v < 0 ? "-" : "";
+    return sign + "$" + Math.abs(v).toFixed(2);
+  }
+
+  function buildShareText(split, opts) {
+    opts = opts || {};
+    var lines = [];
+    lines.push("Check split");
+    lines.push("────────────");
+    for (var i = 0; i < split.people.length; i++) {
+      var p = split.people[i];
+      if (p.itemTotal === 0 && p.total === 0) continue;
+      lines.push(p.name + ": " + formatMoney(p.total));
+    }
+    if (split.unassigned.total > 0) {
+      lines.push("Unassigned: " + formatMoney(split.unassigned.total));
+    }
+    lines.push("────────────");
+    lines.push("Subtotal: " + formatMoney(split.subtotal));
+    lines.push("Tax: " + formatMoney(split.tax));
+    var tipLabel = opts.gratuityOnReceipt ? "Tip (on receipt)" : "Tip" + (opts.tipPercent != null ? " (" + opts.tipPercent + "%)" : "");
+    lines.push(tipLabel + ": " + formatMoney(split.tip));
+    lines.push("Grand: " + formatMoney(split.grand));
+    if (opts.venmo) {
+      lines.push("");
+      lines.push("Venmo: " + opts.venmo);
+    }
+    return lines.join("\n");
+  }
+
+  function splitIntoUnits(item) {
+    var qty = parseInt(item.qty, 10);
+    if (!isFinite(qty) || qty < 2) {
+      return [{
+        name: item.name,
+        price: money(item.price),
+        qty: 1,
+        assignedTo: (item.assignedTo || []).slice()
+      }];
+    }
+    var totalCents = Math.round((Number(item.price) || 0) * 100);
+    var base = Math.floor(totalCents / qty);
+    var rem = totalCents - base * qty;
+    var rawName = String(item.name || "").replace(/^\d{1,2}\s*[xX×]\s*/, "").replace(/^\d{1,2}\s+/, "").trim() || item.name;
+    var units = [];
+    for (var i = 0; i < qty; i++) {
+      var c = base + (i >= qty - rem ? 1 : 0);
+      units.push({
+        name: rawName + " (" + (i + 1) + "/" + qty + ")",
+        price: c / 100,
+        qty: 1,
+        assignedTo: []
+      });
+    }
+    return units;
+  }
+
+  var api = {
+    money: money,
+    toCents: toCents,
+    parseReceipt: parseReceipt,
+    parseQtyName: parseQtyName,
+    classifyName: classifyName,
+    trailingPrice: trailingPrice,
+    computeSplit: computeSplit,
+    formatMoney: formatMoney,
+    buildShareText: buildShareText,
+    largestRemainder: largestRemainder,
+    splitIntoUnits: splitIntoUnits
+  };
+
+  if (typeof module !== "undefined" && module.exports) {
+    module.exports = api;
+  } else {
+    root.ReceiptSplit = api;
+  }
+})(typeof window !== "undefined" ? window : global);

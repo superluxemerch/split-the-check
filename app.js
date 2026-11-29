@@ -1,0 +1,653 @@
+(function () {
+  "use strict";
+
+  var P = window.ReceiptSplit;
+  var STORE = "split-check-v1";
+  var HINT_KEY = "split-check-ios-hint";
+  var app = document.getElementById("app");
+  var toastEl = document.getElementById("toast");
+  var state = loadState() || defaultState();
+
+  function uid(prefix) {
+    return (prefix || "id") + Math.random().toString(36).slice(2, 9);
+  }
+
+  function defaultPeople() {
+    var arr = [];
+    for (var i = 1; i <= 11; i++) arr.push({ id: "p" + i, name: "P" + i });
+    return arr;
+  }
+
+  function defaultState() {
+    return {
+      step: "start",
+      people: defaultPeople(),
+      items: [],
+      tax: 0,
+      tipPercent: 20,
+      customTipAmount: false,
+      tipAmount: 0,
+      gratuityOnReceipt: false,
+      receiptGrat: 0,
+      venmo: "",
+      ocrText: "",
+      receiptSubtotal: null,
+      selectedItemId: null
+    };
+  }
+
+  function loadState() {
+    try {
+      var raw = localStorage.getItem(STORE);
+      if (!raw) return null;
+      var s = JSON.parse(raw);
+      if (!s || !s.people) return null;
+      return s;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  function save() {
+    try {
+      localStorage.setItem(STORE, JSON.stringify(state));
+    } catch (e) {}
+  }
+
+  function esc(s) {
+    return String(s == null ? "" : s)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  function moneyVal(n) {
+    var v = Number(n);
+    if (!isFinite(v)) return "";
+    return v.toFixed(2);
+  }
+
+  function toast(msg) {
+    toastEl.textContent = msg;
+    toastEl.classList.add("show");
+    clearTimeout(toast._t);
+    toast._t = setTimeout(function () { toastEl.classList.remove("show"); }, 1800);
+  }
+
+  function splitNow() {
+    return P.computeSplit(state);
+  }
+
+  function itemsSubtotal() {
+    var s = 0;
+    for (var i = 0; i < state.items.length; i++) s += Number(state.items[i].price) || 0;
+    return P.money(s);
+  }
+
+  function findItem(id) {
+    for (var i = 0; i < state.items.length; i++) if (state.items[i].id === id) return state.items[i];
+    return null;
+  }
+
+  function personName(id) {
+    for (var i = 0; i < state.people.length; i++) if (state.people[i].id === id) return state.people[i].name;
+    return id;
+  }
+
+  function assignedLabel(item) {
+    var ids = item.assignedTo || [];
+    if (!ids.length) return "Unassigned — tap, then tap names";
+    if (ids.length === state.people.length) return "Split across everyone";
+    return ids.map(personName).join(", ");
+  }
+
+  /* ---------- guest results view from URL hash ---------- */
+  function encodeResults(split) {
+    var data = {
+      v: 1,
+      p: split.people.filter(function (p) { return p.total > 0; }).map(function (p) {
+        return { n: p.name, t: p.total };
+      }),
+      u: split.unassigned.total > 0 ? split.unassigned.total : 0,
+      s: split.subtotal,
+      x: split.tax,
+      i: split.tip,
+      g: split.grand,
+      m: state.venmo || ""
+    };
+    return btoa(unescape(encodeURIComponent(JSON.stringify(data))))
+      .replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+  }
+
+  function decodeResults(hash) {
+    try {
+      var raw = hash.replace(/^#r=/, "").replace(/-/g, "+").replace(/_/g, "/");
+      while (raw.length % 4) raw += "=";
+      return JSON.parse(decodeURIComponent(escape(atob(raw))));
+    } catch (e) {
+      return null;
+    }
+  }
+
+  function resultsUrl() {
+    var base = location.origin + location.pathname;
+    return base + "#r=" + encodeResults(splitNow());
+  }
+
+  function venmoUrl(amount, name) {
+    var handle = (state.venmo || "").replace(/^@/, "").trim();
+    if (!handle) return null;
+    var note = "Dinner" + (name ? " — " + name : "");
+    return "https://venmo.com/?txn=pay&recipients=" + encodeURIComponent(handle) +
+      "&amount=" + encodeURIComponent(Number(amount).toFixed(2)) +
+      "&note=" + encodeURIComponent(note);
+  }
+
+  /* ---------- render ---------- */
+  function stepsNav() {
+    var labels = [
+      ["start", "1 Snap"],
+      ["review", "2 Review"],
+      ["assign", "3 Assign"],
+      ["totals", "4 Totals"]
+    ];
+    var order = { start: 0, review: 1, assign: 2, totals: 3 };
+    var cur = order[state.step] || 0;
+    return '<div class="steps">' + labels.map(function (l, i) {
+      var cls = "step-tab" + (l[0] === state.step ? " on" : (i < cur ? " done" : ""));
+      return '<button type="button" class="' + cls + '" data-action="goto" data-step="' + l[0] + '">' + l[1] + "</button>";
+    }).join("") + "</div>";
+  }
+
+  function renderStart() {
+    var ios = !localStorage.getItem(HINT_KEY) &&
+      /iPhone|iPad|iPod/.test(navigator.userAgent) &&
+      !window.navigator.standalone;
+    var people = state.people.map(function (p) {
+      return '<div class="person-edit">' +
+        '<input type="text" data-field="pname" data-id="' + esc(p.id) + '" value="' + esc(p.name) + '" aria-label="Name">' +
+        '<button type="button" class="rm" data-action="rm-person" data-id="' + esc(p.id) + '" aria-label="Remove">×</button>' +
+        "</div>";
+    }).join("");
+    return stepsNav() +
+      "<h1>Split the check</h1>" +
+      '<p class="sub">One bill, ' + state.people.length + " people, 20% tip. Snap the receipt or enter items by hand.</p>" +
+      (ios ? '<div class="ios-hint">Add this to your Home Screen: tap the Share button, then <b style="color:#fff">Add to Home Screen</b>.<button type="button" data-action="dismiss-hint" aria-label="Dismiss">×</button></div>' : "") +
+      '<p class="lbl">Who\'s here</p>' +
+      '<div class="people-grid">' + people + "</div>" +
+      '<button type="button" class="btn btn-ghost" data-action="add-person">+ Add a person</button>' +
+      '<label class="btn btn-primary file-btn">Take photo of receipt' +
+        '<input type="file" accept="image/*" capture="environment" data-action="ocr-file">' +
+      "</label>" +
+      '<label class="btn file-btn">Choose a photo' +
+        '<input type="file" accept="image/*" data-action="ocr-file">' +
+      "</label>" +
+      '<button type="button" class="btn" data-action="manual">Enter items by hand</button>' +
+      (state.items.length ? '<button type="button" class="btn btn-ghost" data-action="goto" data-step="review">Resume this check</button>' : "") +
+      '<button type="button" class="btn btn-danger" data-action="reset">Start over</button>';
+  }
+
+  function renderProgress(pct, msg) {
+    return "<h1>Reading receipt…</h1>" +
+      '<p class="sub center">' + esc(msg || "This can take a little while on a phone.") + "</p>" +
+      '<div class="progress"><div class="bar"><i style="width:' + Math.round((pct || 0) * 100) + '%"></i></div></div>';
+  }
+
+  function renderReview() {
+    var sub = itemsSubtotal();
+    var warn = "";
+    if (state.receiptSubtotal != null && Math.abs(state.receiptSubtotal - sub) > 0.04) {
+      warn = '<div class="warn">Items add up to ' + P.formatMoney(sub) +
+        ", but the receipt subtotal was " + P.formatMoney(state.receiptSubtotal) +
+        ". Fix any lines the scan missed before you assign.</div>";
+    }
+    var items = state.items.map(function (it) {
+      var splitBtn = (it.qty && it.qty >= 2)
+        ? '<button type="button" class="btn tiny" data-action="split-units" data-id="' + esc(it.id) +
+          '">Split into ' + it.qty + " units (" + P.formatMoney(it.price / it.qty) + " each)</button>"
+        : "";
+      return '<div class="item">' +
+        '<div class="item-row">' +
+          '<input class="name" type="text" data-field="iname" data-id="' + esc(it.id) + '" value="' + esc(it.name) + '" aria-label="Item">' +
+          '<input class="price" type="number" inputmode="decimal" step="0.01" data-field="iprice" data-id="' + esc(it.id) + '" value="' + moneyVal(it.price) + '" aria-label="Price">' +
+          '<button type="button" class="icon-btn" data-action="rm-item" data-id="' + esc(it.id) + '" aria-label="Delete">×</button>' +
+        "</div>" + splitBtn +
+      "</div>";
+    }).join("") || '<p class="note">No items yet. Add them below.</p>';
+
+    return stepsNav() +
+      "<h1>Review items</h1>" +
+      '<p class="sub">Fix anything the scan got wrong, then continue.</p>' +
+      warn +
+      items +
+      '<button type="button" class="btn btn-ghost" data-action="add-item">+ Add an item</button>' +
+      '<div class="totals-card">' +
+        '<div class="kv"><span class="muted">Items</span><span class="money" id="sub-display">' + P.formatMoney(sub) + "</span></div>" +
+        '<label class="field"><span>Tax</span>' +
+          '<input type="number" inputmode="decimal" step="0.01" data-field="tax" value="' + moneyVal(state.tax) + '">' +
+        "</label>" +
+        '<label class="toggle"><input type="checkbox" data-field="grat-on"' + (state.gratuityOnReceipt ? " checked" : "") + ">" +
+          "Gratuity already on the receipt</label>" +
+        (state.gratuityOnReceipt
+          ? '<label class="field"><span>Receipt gratuity</span><input type="number" inputmode="decimal" step="0.01" data-field="receipt-grat" value="' + moneyVal(state.receiptGrat) + '"></label>'
+          : '<label class="toggle"><input type="checkbox" data-field="custom-tip"' + (state.customTipAmount ? " checked" : "") + ">Enter a tip amount instead of %</label>" +
+            (state.customTipAmount
+              ? '<label class="field"><span>Tip amount</span><input type="number" inputmode="decimal" step="0.01" data-field="tip-amount" value="' + moneyVal(state.tipAmount) + '"></label>'
+              : '<label class="field"><span>Tip %</span><input type="number" inputmode="decimal" step="0.5" data-field="tip-pct" value="' + esc(state.tipPercent) + '"></label>')) +
+        '<div class="kv"><span class="muted">Tip</span><span class="money" id="tip-display">' + P.formatMoney(splitNow().tip) + "</span></div>" +
+        '<div class="kv"><span>Grand total</span><span class="money" id="grand-display">' + P.formatMoney(splitNow().grand) + "</span></div>" +
+      "</div>" +
+      (state.ocrText ? "<details><summary>Raw scan text</summary><div class=\"ocr-box\">" + esc(state.ocrText) + "</div></details>" : "") +
+      '<button type="button" class="btn btn-primary" data-action="goto" data-step="assign">Assign items</button>';
+  }
+
+  function renderAssign() {
+    var split = splitNow();
+    var items = state.items.map(function (it) {
+      var ids = it.assignedTo || [];
+      var un = !ids.length;
+      var sel = state.selectedItemId === it.id;
+      var cls = "item" + (un ? " unassigned" : "") + (sel ? " selected" : "");
+      return '<div class="' + cls + '" data-action="select-item" data-id="' + esc(it.id) + '">' +
+        '<div class="item-row">' +
+          "<div style=\"flex:1\"><strong>" + esc(it.name) + "</strong></div>" +
+          '<div class="money" style="font-size:1.15rem">' + P.formatMoney(it.price) + "</div>" +
+        "</div>" +
+        '<div class="item-assigned' + (ids.length ? " has" : "") + '">' + assignedLabel(it) + "</div>" +
+        '<button type="button" class="btn tiny" data-action="split-all" data-id="' + esc(it.id) + '">Split across everyone</button>' +
+      "</div>";
+    }).join("") || '<p class="note">Add items first.</p>';
+
+    var selected = findItem(state.selectedItemId);
+    var chips = state.people.map(function (p) {
+      var on = selected && (selected.assignedTo || []).indexOf(p.id) !== -1;
+      return '<button type="button" class="chip' + (on ? " on" : "") + '" data-action="toggle-person" data-id="' + esc(p.id) + '">' + esc(p.name) + "</button>";
+    }).join("");
+
+    var bar = '<div class="people-bar">' +
+      '<div class="hint">' + (selected ? "Tapping names for: " + esc(selected.name) : "Tap an item, then tap who had it.") + "</div>" +
+      '<div class="chips">' + chips + "</div>" +
+    "</div>";
+
+    return stepsNav() +
+      "<h1>Assign items</h1>" +
+      (split.unassigned.total > 0
+        ? '<div class="banner">Unassigned: ' + P.formatMoney(split.unassigned.total) + " (items + tax + tip share)</div>"
+        : '<p class="note">All items are assigned.</p>') +
+      items +
+      '<button type="button" class="btn btn-primary" data-action="goto" data-step="totals">See totals</button>' +
+      bar;
+  }
+
+  function renderTotals() {
+    var split = splitNow();
+    var cards = split.people.map(function (p) {
+      if (p.total === 0 && p.itemTotal === 0) {
+        return '<div class="person-card"><h2>' + esc(p.name) + '</h2><p class="note">Nothing assigned.</p></div>';
+      }
+      var lines = p.lines.map(function (ln) {
+        var tag = ln.split ? " (÷" + ln.among + ")" : "";
+        return "<div><span>" + esc(ln.name) + tag + "</span><span>" + P.formatMoney(ln.share) + "</span></div>";
+      }).join("");
+      var handle = (state.venmo || "").replace(/^@/, "").trim();
+      var requestUrl = handle
+        ? "https://venmo.com/?txn=charge&recipients=" + encodeURIComponent(handle) +
+          "&amount=" + encodeURIComponent(Number(p.total).toFixed(2)) +
+          "&note=" + encodeURIComponent("Dinner — " + p.name)
+        : null;
+      return '<div class="person-card">' +
+        "<h2>" + esc(p.name) + "</h2>" +
+        '<div class="lines">' + lines + "</div>" +
+        '<div class="kv"><span class="muted">Items</span><span>' + P.formatMoney(p.itemTotal) + "</span></div>" +
+        '<div class="kv"><span class="muted">Tax</span><span>' + P.formatMoney(p.taxShare) + "</span></div>" +
+        '<div class="kv"><span class="muted">Tip</span><span>' + P.formatMoney(p.tipShare) + "</span></div>" +
+        '<div class="grand">' + P.formatMoney(p.total) + "</div>" +
+        (requestUrl ? '<a class="btn btn-primary" style="margin-top:12px;text-decoration:none" href="' + esc(requestUrl) + '">Venmo request ' + P.formatMoney(p.total) + "</a>" : "") +
+      "</div>";
+    }).join("");
+
+    var un = "";
+    if (split.unassigned.total > 0) {
+      un = '<div class="person-card" style="border-color:var(--red)">' +
+        "<h2>Unassigned</h2>" +
+        '<div class="grand">' + P.formatMoney(split.unassigned.total) + "</div>" +
+        '<p class="note">Go back and assign these so the split is complete.</p></div>';
+    }
+
+    var url = resultsUrl();
+    var qr = "https://api.qrserver.com/v1/create-qr-code/?size=280x280&margin=8&data=" + encodeURIComponent(url);
+
+    return stepsNav() +
+      "<h1>Everyone's totals</h1>" +
+      '<div class="totals-card">' +
+        '<div class="kv"><span class="muted">Subtotal</span><span>' + P.formatMoney(split.subtotal) + "</span></div>" +
+        '<div class="kv"><span class="muted">Tax</span><span>' + P.formatMoney(split.tax) + "</span></div>" +
+        '<div class="kv"><span class="muted">Tip' +
+          (state.gratuityOnReceipt ? " (on receipt)" : (state.customTipAmount ? "" : " (" + state.tipPercent + "%)")) +
+          "</span><span>" + P.formatMoney(split.tip) + "</span></div>" +
+        '<div class="kv"><span>Grand total</span><span class="money" style="color:var(--amber);font-size:1.35rem">' + P.formatMoney(split.grand) + "</span></div>" +
+      "</div>" +
+      '<label class="field"><span>Your Venmo (optional, for pay links)</span>' +
+        '<input type="text" data-field="venmo" value="' + esc(state.venmo) + '" placeholder="@yourname" autocomplete="off" autocapitalize="off">' +
+      "</label>" +
+      cards + un +
+      '<button type="button" class="btn btn-primary" data-action="share">Copy / Share totals</button>' +
+      '<p class="lbl">Guest link — they can scan to see what they owe</p>' +
+      '<img class="qr" alt="QR code for this split" src="' + esc(qr) + '">' +
+      '<button type="button" class="btn btn-ghost" data-action="copy-link">Copy guest link</button>' +
+      '<p class="note">Assignment stays on this phone. The link shares the final amounts, not a live claim board.</p>' +
+      '<button type="button" class="btn btn-ghost" data-action="goto" data-step="assign">Back to assign</button>';
+  }
+
+  function renderGuest(data) {
+    var venmo = data.m || "";
+    var cards = (data.p || []).map(function (p) {
+      var v = venmo
+        ? "https://venmo.com/?txn=pay&recipients=" + encodeURIComponent(String(venmo).replace(/^@/, "")) +
+          "&amount=" + encodeURIComponent(Number(p.t).toFixed(2)) +
+          "&note=" + encodeURIComponent("Dinner — " + p.n)
+        : null;
+      return '<div class="person-card guest">' +
+        "<h2>" + esc(p.n) + "</h2>" +
+        '<div class="grand">' + P.formatMoney(p.t) + "</div>" +
+        (v ? '<a class="btn btn-primary" style="margin-top:12px;text-decoration:none" href="' + esc(v) + '">Pay on Venmo</a>' : "") +
+      "</div>";
+    }).join("");
+    return '<div class="guest">' +
+      "<h1>Check split</h1>" +
+      '<div class="totals-card">' +
+        '<div class="kv"><span class="muted">Subtotal</span><span>' + P.formatMoney(data.s) + "</span></div>" +
+        '<div class="kv"><span class="muted">Tax</span><span>' + P.formatMoney(data.x) + "</span></div>" +
+        '<div class="kv"><span class="muted">Tip</span><span>' + P.formatMoney(data.i) + "</span></div>" +
+        '<div class="kv"><span>Grand</span><span class="money" style="color:var(--amber)">' + P.formatMoney(data.g) + "</span></div>" +
+      "</div>" +
+      cards +
+      (data.u ? '<div class="person-card"><h2>Unassigned</h2><div class="grand">' + P.formatMoney(data.u) + "</div></div>" : "") +
+      (venmo ? '<p class="note">Venmo: @' + esc(String(venmo).replace(/^@/, "")) + "</p>" : "") +
+    "</div>";
+  }
+
+  function render() {
+    if (location.hash.indexOf("#r=") === 0) {
+      var data = decodeResults(location.hash);
+      app.innerHTML = data ? renderGuest(data) : "<h1>Link didn't load</h1><p class='sub'>Ask for the totals to be shared again.</p>";
+      document.body.style.paddingBottom = "";
+      return;
+    }
+    var html;
+    if (state.step === "review") html = renderReview();
+    else if (state.step === "assign") html = renderAssign();
+    else if (state.step === "totals") html = renderTotals();
+    else html = renderStart();
+    app.innerHTML = html;
+    document.body.style.paddingBottom = state.step === "assign" ? "160px" : "";
+  }
+
+  function updateDerived() {
+    var sub = document.getElementById("sub-display");
+    var tip = document.getElementById("tip-display");
+    var grand = document.getElementById("grand-display");
+    if (sub || tip || grand) {
+      var s = splitNow();
+      if (sub) sub.textContent = P.formatMoney(itemsSubtotal());
+      if (tip) tip.textContent = P.formatMoney(s.tip);
+      if (grand) grand.textContent = P.formatMoney(s.grand);
+    }
+  }
+
+  /* ---------- OCR ---------- */
+  function downscale(img, max) {
+    var w = img.naturalWidth || img.width;
+    var h = img.naturalHeight || img.height;
+    var scale = Math.min(1, max / Math.max(w, h));
+    var cw = Math.max(1, Math.round(w * scale));
+    var ch = Math.max(1, Math.round(h * scale));
+    var c = document.createElement("canvas");
+    c.width = cw;
+    c.height = ch;
+    var ctx = c.getContext("2d");
+    ctx.drawImage(img, 0, 0, cw, ch);
+    return c;
+  }
+
+  function loadImage(file) {
+    return new Promise(function (resolve, reject) {
+      var url = URL.createObjectURL(file);
+      var img = new Image();
+      img.onload = function () { URL.revokeObjectURL(url); resolve(img); };
+      img.onerror = function () { URL.revokeObjectURL(url); reject(new Error("Couldn't open that image")); };
+      img.src = url;
+    });
+  }
+
+  function applyParse(parsed, rawText) {
+    state.items = (parsed.items || []).map(function (it) {
+      return {
+        id: uid("it"),
+        name: it.name,
+        price: it.price,
+        qty: it.qty || 1,
+        assignedTo: []
+      };
+    });
+    state.tax = parsed.tax || 0;
+    state.receiptSubtotal = parsed.subtotal;
+    state.ocrText = rawText || "";
+    if (parsed.foundGrat) {
+      state.gratuityOnReceipt = true;
+      state.receiptGrat = parsed.gratuity || 0;
+    }
+    state.selectedItemId = null;
+    state.step = "review";
+    save();
+    render();
+    if (!state.items.length) toast("Couldn't read line items — add them by hand");
+  }
+
+  async function runOcr(file) {
+    if (!file) return;
+    if (typeof Tesseract === "undefined") {
+      toast("Scanner didn't load — check your connection");
+      return;
+    }
+    state.step = "ocr";
+    app.innerHTML = renderProgress(0.02, "Opening photo…");
+    try {
+      var img = await loadImage(file);
+      var canvas = downscale(img, 1600);
+      app.innerHTML = renderProgress(0.05, "Reading the receipt…");
+      var worker = await Tesseract.createWorker("eng", 1, {
+        logger: function (m) {
+          if (m.status === "recognizing text") {
+            app.innerHTML = renderProgress(m.progress, "Reading the receipt… " + Math.round(m.progress * 100) + "%");
+          } else if (m.status) {
+            app.innerHTML = renderProgress(0.08, "Preparing scanner…");
+          }
+        }
+      });
+      var result = await worker.recognize(canvas);
+      await worker.terminate();
+      var text = (result && result.data && result.data.text) || "";
+      applyParse(P.parseReceipt(text), text);
+    } catch (e) {
+      state.step = "start";
+      save();
+      render();
+      toast("Scan failed — enter items by hand");
+    }
+  }
+
+  /* ---------- events ---------- */
+  function onField(field, el, id) {
+    var val = el.type === "checkbox" ? el.checked : el.value;
+    if (field === "pname") {
+      for (var i = 0; i < state.people.length; i++) if (state.people[i].id === id) state.people[i].name = val;
+    } else if (field === "iname") {
+      var it = findItem(id); if (it) it.name = val;
+    } else if (field === "iprice") {
+      it = findItem(id); if (it) it.price = parseFloat(val) || 0;
+      updateDerived();
+    } else if (field === "tax") {
+      state.tax = parseFloat(val) || 0;
+      updateDerived();
+    } else if (field === "tip-pct") {
+      state.tipPercent = parseFloat(val) || 0;
+      updateDerived();
+    } else if (field === "tip-amount") {
+      state.tipAmount = parseFloat(val) || 0;
+      updateDerived();
+    } else if (field === "receipt-grat") {
+      state.receiptGrat = parseFloat(val) || 0;
+      updateDerived();
+    } else if (field === "venmo") {
+      state.venmo = val;
+    } else if (field === "grat-on") {
+      state.gratuityOnReceipt = !!val;
+      save(); render(); return;
+    } else if (field === "custom-tip") {
+      state.customTipAmount = !!val;
+      save(); render(); return;
+    }
+    save();
+  }
+
+  function shareText() {
+    return P.buildShareText(splitNow(), {
+      venmo: state.venmo ? ("@" + String(state.venmo).replace(/^@/, "")) : "",
+      tipPercent: state.customTipAmount || state.gratuityOnReceipt ? null : state.tipPercent,
+      gratuityOnReceipt: state.gratuityOnReceipt
+    });
+  }
+
+  async function doShare() {
+    var text = shareText();
+    if (navigator.share) {
+      try {
+        await navigator.share({ title: "Check split", text: text });
+        return;
+      } catch (e) {
+        if (e && e.name === "AbortError") return;
+      }
+    }
+    try {
+      await navigator.clipboard.writeText(text);
+      toast("Copied totals");
+    } catch (e) {
+      window.prompt("Copy totals:", text);
+    }
+  }
+
+  async function copyLink() {
+    var url = resultsUrl();
+    try {
+      await navigator.clipboard.writeText(url);
+      toast("Guest link copied");
+    } catch (e) {
+      window.prompt("Copy link:", url);
+    }
+  }
+
+  app.addEventListener("click", function (e) {
+    var t = e.target.closest("[data-action]");
+    if (!t || t.tagName === "INPUT") return;
+    var action = t.getAttribute("data-action");
+    var id = t.getAttribute("data-id");
+    if (action === "goto") {
+      var step = t.getAttribute("data-step");
+      if (step === "assign" && !state.items.length) { toast("Add items first"); return; }
+      if (step === "totals" && !state.items.length) { toast("Add items first"); return; }
+      state.step = step;
+      save(); render();
+    } else if (action === "manual") {
+      if (!state.items.length) {
+        state.items = [{ id: uid("it"), name: "", price: 0, qty: 1, assignedTo: [] }];
+      }
+      state.step = "review";
+      save(); render();
+    } else if (action === "add-person") {
+      var n = state.people.length + 1;
+      state.people.push({ id: uid("p"), name: "P" + n });
+      save(); render();
+    } else if (action === "rm-person") {
+      if (state.people.length <= 1) { toast("Need at least one person"); return; }
+      state.people = state.people.filter(function (p) { return p.id !== id; });
+      state.items.forEach(function (it) {
+        it.assignedTo = (it.assignedTo || []).filter(function (x) { return x !== id; });
+      });
+      save(); render();
+    } else if (action === "add-item") {
+      state.items.push({ id: uid("it"), name: "", price: 0, qty: 1, assignedTo: [] });
+      save(); render();
+    } else if (action === "rm-item") {
+      state.items = state.items.filter(function (it) { return it.id !== id; });
+      if (state.selectedItemId === id) state.selectedItemId = null;
+      save(); render();
+    } else if (action === "split-units") {
+      var item = findItem(id);
+      if (!item) return;
+      var units = P.splitIntoUnits(item);
+      var next = [];
+      state.items.forEach(function (it) {
+        if (it.id !== id) next.push(it);
+        else units.forEach(function (u) {
+          next.push({ id: uid("it"), name: u.name, price: u.price, qty: 1, assignedTo: [] });
+        });
+      });
+      state.items = next;
+      save(); render();
+    } else if (action === "select-item") {
+      state.selectedItemId = (state.selectedItemId === id) ? null : id;
+      render();
+    } else if (action === "toggle-person") {
+      var cur = findItem(state.selectedItemId);
+      if (!cur) { toast("Tap an item first"); return; }
+      var set = cur.assignedTo || [];
+      var idx = set.indexOf(id);
+      if (idx === -1) set.push(id);
+      else set.splice(idx, 1);
+      cur.assignedTo = set;
+      save(); render();
+    } else if (action === "split-all") {
+      item = findItem(id);
+      if (!item) return;
+      item.assignedTo = state.people.map(function (p) { return p.id; });
+      state.selectedItemId = id;
+      save(); render();
+    } else if (action === "share") {
+      doShare();
+    } else if (action === "copy-link") {
+      copyLink();
+    } else if (action === "reset") {
+      if (confirm("Clear this check and start over?")) {
+        state = defaultState();
+        save(); render();
+      }
+    } else if (action === "dismiss-hint") {
+      localStorage.setItem(HINT_KEY, "1");
+      render();
+    }
+  });
+
+  app.addEventListener("input", function (e) {
+    var el = e.target;
+    var field = el.getAttribute("data-field");
+    if (!field) return;
+    onField(field, el, el.getAttribute("data-id"));
+  });
+
+  app.addEventListener("change", function (e) {
+    var el = e.target;
+    if (el.matches('input[type=file][data-action="ocr-file"]')) {
+      var file = el.files && el.files[0];
+      el.value = "";
+      runOcr(file);
+      return;
+    }
+    var field = el.getAttribute("data-field");
+    if (field) onField(field, el, el.getAttribute("data-id"));
+  });
+
+  window.addEventListener("hashchange", render);
+  render();
+})();
