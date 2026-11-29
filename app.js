@@ -36,7 +36,9 @@
       groups: [],
       totalsView: "person",
       selectedGroupId: null,
-      selectedPersonId: null
+      selectedPersonId: null,
+      receiptTotal: null,
+      printedTotal: null
     };
   }
 
@@ -132,6 +134,36 @@
     return hasGroups() && state.totalsView !== "person";
   }
 
+  function totalWarningHtml(split) {
+    if (!split || !split.totalMismatch || split.printedTotal == null) return "";
+    return '<div class="warn-loud">This split is ' + P.formatMoney(split.grand) +
+      ", but the receipt total was " + P.formatMoney(split.printedTotal) +
+      ". Gratuity may be getting added twice. Set Receipt total to " +
+      P.formatMoney(split.printedTotal) + " so the split matches the check.</div>";
+  }
+
+  function findPerson(id) {
+    return P.findById(state.people || [], id);
+  }
+
+  function venmoPayUrl(amount, label) {
+    var handle = (state.venmo || "").replace(/^@/, "").trim();
+    if (!handle || !(amount > 0)) return "";
+    return "https://venmo.com/?txn=pay&recipients=" + encodeURIComponent(handle) +
+      "&amount=" + encodeURIComponent(Number(amount).toFixed(2)) +
+      "&note=" + encodeURIComponent("Dinner" + (label ? " — " + label : ""));
+  }
+
+  function textButton(entity, phone, kind) {
+    var label = entity.count ? entity.name + " (" + entity.count + ")" : entity.name;
+    var body = P.buildSmsText(entity, {
+      venmoUrl: venmoPayUrl(entity.total, label) || "",
+      venmo: state.venmo || ""
+    });
+    var href = P.smsHref(body, phone || "");
+    return '<a class="btn btn-text" href="' + esc(href) + '">Text</a>';
+  }
+
   function assignedLabel(item) {
     var ids = item.assignedTo || [];
     if (!ids.length) return "Unassigned — tap, then tap a group or a name";
@@ -151,12 +183,16 @@
   function shareRows(split) {
     if (useGroupView()) {
       var rows = [];
+      var groupedIds = {};
       (split.groups || []).forEach(function (g) {
+        (g.memberIds || []).forEach(function (id) { groupedIds[String(id)] = true; });
+        (g.members || []).forEach(function (m) { groupedIds[String(m.id)] = true; });
         if (g.total > 0 || g.itemTotal > 0) {
           rows.push({ n: g.count ? g.name + " (" + g.count + ")" : g.name, t: g.total });
         }
       });
       (split.solos || []).forEach(function (p) {
+        if (groupedIds[String(p.id)]) return;
         if (p.total > 0 || p.itemTotal > 0) rows.push({ n: p.name, t: p.total });
       });
       return rows;
@@ -268,7 +304,8 @@
       "</label>" +
       '<button type="button" class="btn" data-action="manual">Enter items by hand</button>' +
       (state.items.length ? '<button type="button" class="btn btn-ghost" data-action="goto" data-step="review">Resume this check</button>' : "") +
-      '<button type="button" class="btn btn-danger" data-action="reset">Start over</button>';
+      '<button type="button" class="btn btn-danger" data-action="reset">Start over</button>' +
+      '<p class="ver">v3</p>';
   }
 
   function renderProgress(pct, msg) {
@@ -279,9 +316,10 @@
 
   function renderReview() {
     var sub = itemsSubtotal();
-    var warn = "";
+    var split = splitNow();
+    var warn = totalWarningHtml(split);
     if (state.receiptSubtotal != null && Math.abs(state.receiptSubtotal - sub) > 0.04) {
-      warn = '<div class="warn">Items add up to ' + P.formatMoney(sub) +
+      warn += '<div class="warn">Items add up to ' + P.formatMoney(sub) +
         ", but the receipt subtotal was " + P.formatMoney(state.receiptSubtotal) +
         ". Fix any lines the scan missed before you assign.</div>";
     }
@@ -310,16 +348,24 @@
         '<label class="field"><span>Tax</span>' +
           '<input type="number" inputmode="decimal" step="0.01" data-field="tax" value="' + moneyVal(state.tax) + '">' +
         "</label>" +
+        '<label class="field"><span>Receipt total</span>' +
+          '<input type="number" inputmode="decimal" step="0.01" data-field="receipt-total" value="' +
+            (state.receiptTotal != null && state.receiptTotal !== "" ? moneyVal(state.receiptTotal) : "") +
+            '" placeholder="Printed total">' +
+        "</label>" +
+        '<p class="note">If this is set, the split matches this amount. Tax + tip/fees make up the difference from the items. Do not add 20% if the check already includes gratuity.</p>' +
         '<label class="toggle"><input type="checkbox" data-field="grat-on"' + (state.gratuityOnReceipt ? " checked" : "") + ">" +
           "Gratuity already on the receipt</label>" +
-        (state.gratuityOnReceipt
+        (state.receiptTotal != null && state.receiptTotal !== ""
+          ? ""
+          : (state.gratuityOnReceipt
           ? '<label class="field"><span>Receipt gratuity</span><input type="number" inputmode="decimal" step="0.01" data-field="receipt-grat" value="' + moneyVal(state.receiptGrat) + '"></label>'
           : '<label class="toggle"><input type="checkbox" data-field="custom-tip"' + (state.customTipAmount ? " checked" : "") + ">Enter a tip amount instead of %</label>" +
             (state.customTipAmount
               ? '<label class="field"><span>Tip amount</span><input type="number" inputmode="decimal" step="0.01" data-field="tip-amount" value="' + moneyVal(state.tipAmount) + '"></label>'
-              : '<label class="field"><span>Tip %</span><input type="number" inputmode="decimal" step="0.5" data-field="tip-pct" value="' + esc(state.tipPercent) + '"></label>')) +
-        '<div class="kv"><span class="muted">Tip</span><span class="money" id="tip-display">' + P.formatMoney(splitNow().tip) + "</span></div>" +
-        '<div class="kv"><span>Grand total</span><span class="money" id="grand-display">' + P.formatMoney(splitNow().grand) + "</span></div>" +
+              : '<label class="field"><span>Tip %</span><input type="number" inputmode="decimal" step="0.5" data-field="tip-pct" value="' + esc(state.tipPercent) + '"></label>'))) +
+        '<div class="kv"><span class="muted">Tip / fees</span><span class="money" id="tip-display">' + P.formatMoney(split.tip) + "</span></div>" +
+        '<div class="kv"><span>Grand total</span><span class="money" id="grand-display">' + P.formatMoney(split.grand) + "</span></div>" +
       "</div>" +
       (state.ocrText ? "<details><summary>Raw scan text</summary><div class=\"ocr-box\">" + esc(state.ocrText) + "</div></details>" : "") +
       '<button type="button" class="btn btn-primary" data-action="goto" data-step="assign">Assign items</button>';
@@ -381,7 +427,14 @@
       return '<a class="btn btn-primary" style="margin-top:12px;text-decoration:none" href="' + esc(url) + '">Venmo request ' + P.formatMoney(amount) + "</a>";
     }
 
+    function phoneField(field, id, phone) {
+      return '<label class="field"><span>Phone (optional, for Text)</span>' +
+        '<input type="tel" inputmode="tel" autocomplete="tel" data-field="' + field +
+        '" data-id="' + esc(id) + '" value="' + esc(phone || "") + '" placeholder="4805551234"></label>';
+    }
+
     function personCard(p, extraNote) {
+      var src = findPerson(p.id) || {};
       if (p.total === 0 && p.itemTotal === 0) {
         return '<div class="person-card"><h2>' + esc(p.name) + '</h2><p class="note">Nothing assigned.</p></div>';
       }
@@ -395,38 +448,53 @@
         '<div class="lines">' + lines + "</div>" +
         '<div class="kv"><span class="muted">Items</span><span>' + P.formatMoney(p.itemTotal) + "</span></div>" +
         '<div class="kv"><span class="muted">Tax</span><span>' + P.formatMoney(p.taxShare) + "</span></div>" +
-        '<div class="kv"><span class="muted">Tip</span><span>' + P.formatMoney(p.tipShare) + "</span></div>" +
+        '<div class="kv"><span class="muted">Tip / fees</span><span>' + P.formatMoney(p.tipShare) + "</span></div>" +
         '<div class="grand">' + P.formatMoney(p.total) + "</div>" +
+        phoneField("pphone", p.id, src.phone) +
+        textButton(p, src.phone) +
         venmoRequest(p.total, p.name) +
       "</div>";
     }
 
     function groupCard(g) {
+      var src = findGroup(g.id) || {};
+      var label = g.count ? g.name + " (" + g.count + ")" : g.name;
       if (g.total === 0 && g.itemTotal === 0) {
-        return '<div class="person-card"><h2>' + esc(g.name) + (g.count ? " (" + g.count + ")" : "") +
+        return '<div class="person-card"><h2>' + esc(label) +
           '</h2><p class="note">Nothing assigned.</p></div>';
       }
       var memberLines = (g.members || []).map(function (m) {
         return "<div><span>" + esc(m.name) + "</span><span>" + P.formatMoney(m.total) + "</span></div>";
       }).join("");
+      var itemLines = P.mergeLines(g.lines || []).map(function (ln) {
+        var tag = ln.split && ln.among > 1 ? " (÷" + ln.among + ")" : "";
+        return "<div><span>" + esc(ln.name) + tag + "</span><span>" + P.formatMoney(ln.share) + "</span></div>";
+      }).join("");
       var names = (g.members || []).map(function (m) { return m.name; }).join(", ");
-      var label = g.count ? g.name + " (" + g.count + ")" : g.name;
       return '<div class="person-card group-card">' +
         "<h2>" + esc(label) + "</h2>" +
         (names ? '<p class="note">' + esc(names) + "</p>" : '<p class="note">No people in this group yet.</p>') +
         (memberLines ? '<div class="lines">' + memberLines + "</div>" : "") +
+        (itemLines ? '<div class="lines">' + itemLines + "</div>" : "") +
         '<div class="kv"><span class="muted">Items</span><span>' + P.formatMoney(g.itemTotal) + "</span></div>" +
         '<div class="kv"><span class="muted">Tax</span><span>' + P.formatMoney(g.taxShare) + "</span></div>" +
-        '<div class="kv"><span class="muted">Tip</span><span>' + P.formatMoney(g.tipShare) + "</span></div>" +
+        '<div class="kv"><span class="muted">Tip / fees</span><span>' + P.formatMoney(g.tipShare) + "</span></div>" +
         '<div class="grand">' + P.formatMoney(g.total) + "</div>" +
+        phoneField("gphone", g.id, src.phone) +
+        textButton(g, src.phone) +
         venmoRequest(g.total, g.name) +
       "</div>";
     }
 
     var cards;
     if (useGroupView()) {
+      var groupedIds = {};
+      (split.groups || []).forEach(function (g) {
+        (g.memberIds || []).forEach(function (id) { groupedIds[String(id)] = true; });
+        (g.members || []).forEach(function (m) { groupedIds[String(m.id)] = true; });
+      });
       cards = (split.groups || []).map(groupCard).join("") +
-        (split.solos || []).map(function (p) { return personCard(p, "Not in a group"); }).join("");
+        (split.solos || []).filter(function (p) { return !groupedIds[String(p.id)]; }).map(function (p) { return personCard(p, "Not in a group"); }).join("");
     } else {
       cards = (split.people || []).map(function (p) { return personCard(p); }).join("");
     }
@@ -451,6 +519,7 @@
 
     return stepsNav() +
       "<h1>Everyone's totals</h1>" +
+      totalWarningHtml(split) +
       toggle +
       '<div class="totals-card">' +
         '<div class="kv"><span class="muted">Subtotal</span><span>' + P.formatMoney(split.subtotal) + "</span></div>" +
@@ -570,9 +639,19 @@
     state.tax = parsed.tax || 0;
     state.receiptSubtotal = parsed.subtotal;
     state.ocrText = rawText || "";
+    state.printedTotal = parsed.total != null ? parsed.total : null;
+    if (parsed.total != null) {
+      state.receiptTotal = parsed.total;
+    }
     if (parsed.foundGrat) {
       state.gratuityOnReceipt = true;
       state.receiptGrat = parsed.gratuity || 0;
+    } else if (parsed.total != null) {
+      var itemSum = (parsed.items || []).reduce(function (s, it) { return s + (Number(it.price) || 0); }, 0);
+      if (parsed.total > itemSum + (parsed.tax || 0) + 0.04) {
+        state.gratuityOnReceipt = true;
+        state.receiptGrat = P.money(parsed.total - itemSum - (parsed.tax || 0));
+      }
     }
     state.selectedItemId = null;
     state.step = "review";
@@ -638,6 +717,19 @@
     } else if (field === "receipt-grat") {
       state.receiptGrat = parseFloat(val) || 0;
       updateDerived();
+    } else if (field === "receipt-total") {
+      if (val === "" || val == null) state.receiptTotal = null;
+      else {
+        var rt = parseFloat(val);
+        state.receiptTotal = isFinite(rt) ? rt : null;
+      }
+      updateDerived();
+    } else if (field === "pphone") {
+      var person = findPerson(id);
+      if (person) person.phone = val;
+    } else if (field === "gphone") {
+      var grp = findGroup(id);
+      if (grp) grp.phone = val;
     } else if (field === "venmo") {
       state.venmo = val;
     } else if (field === "grat-on") {
@@ -834,8 +926,18 @@
       return;
     }
     var field = el.getAttribute("data-field");
-    if (field) onField(field, el, el.getAttribute("data-id"));
+    if (field) {
+      onField(field, el, el.getAttribute("data-id"));
+      if (field === "receipt-total") {
+        save();
+        render();
+      }
+    }
   });
+
+  if (navigator.serviceWorker) {
+    navigator.serviceWorker.register("sw.js?v=3").catch(function () {});
+  }
 
   window.addEventListener("hashchange", render);
   render();

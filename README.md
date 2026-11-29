@@ -6,7 +6,7 @@ Mobile web app to snap a restaurant receipt and split one check (default party o
 
 1. Open the site on your phone. Name the people, then take a photo of the receipt (or enter items by hand).
 2. Optionally create groups (Pitts, Smiths), then fix any scanned lines and assign items to a group or a person. Shared plates split evenly. Use “Split into N units” for things like 3 margaritas.
-3. Open Totals (By group, or By person), share the list or the QR / guest link. Add your Venmo handle for pay/request links.
+3. Open Totals (By group, or By person). If the check already includes gratuity, set Receipt total to the printed total so 20% is not added again. Share, Text, or show the QR. Add a Venmo handle and optional phone numbers for the Text button.
 
 Tip: on iPhone, Share → Add to Home Screen so it opens like an app.
 

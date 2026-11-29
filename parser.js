@@ -63,24 +63,85 @@
   function classifyName(name) {
     var n = cleanLine(name).toLowerCase();
     n = n.replace(/[:#*\-]+/g, " ").replace(/\s+/g, " ").trim();
+    // Common OCR confusions on receipt keywords
+    n = n.replace(/t0tal/g, "total").replace(/tota1/g, "total").replace(/totai/g, "total").replace(/\btotl\b/g, "total");
+    n = n.replace(/gratulty/g, "gratuity").replace(/gratu1ty/g, "gratuity");
     if (!n) return "ignore";
 
-    if (/\b(suggested|tip\s*guide|grat(?:uity)?\s*guide|you\s*may)\b/.test(n)) return "ignore";
-    if (/\b\d{1,2}\s*%\b/.test(n) && /\b(tip|grat)\b/.test(n) && !/auto|included|added/.test(n)) return "ignore";
+    if (/\b(suggested|tip\s*guide|grat(?:uity)?\s*guide|you\s*may|tip\s*options?|gratuity\s*guide)\b/.test(n)) return "ignore";
+    // Tip-guide tables like "18% 20% 25%" — not an actual charge
+    if ((n.match(/\d{1,2}\s*%/g) || []).length >= 2) return "ignore";
 
     if (/^(visa|mc|mastercard|amex|american express|discover|credit|debit|cash|change|payment|paid|auth|approved|gift\s*card|mastercard)\b/.test(n)) return "ignore";
     if (/^(thank|thanks|server|table|guests?|party\s*(of|size)|opened|closed|copy|merchant|customer|invoice|check\s*#|chk|folio|room|tel|phone|www|http|address)\b/.test(n)) return "ignore";
     if (/^(tip\s*them|survey|feedback|wifi|password)\b/.test(n)) return "ignore";
 
-    if (/\b(auto[\s\-]*grat(?:uity)?|gratuity|service\s*(charge|fee)|service\s*included|tip\s*(added|included)?)\b/.test(n)) {
+    if (/\b(auto[\s\-]*grat(?:uity)?|gratuity|grat(?:uity)?\s*\d{1,2}\s*%|service\s*(charge|fee|chg)|svc\s*(charge|chg|fee)|service\s*included|tip\s*(added|included)|\btip\b)\b/.test(n)) {
       if (/suggested/.test(n)) return "ignore";
+      // A lone "tip" on a tip-guide header without "added/included/grat" and without a later amount is handled by ignore tables
+      if (/^tip$/.test(n)) return "gratuity";
+      if (/\btip\b/.test(n) && !/grat|auto|added|included|service/.test(n) && /\d{1,2}\s*%/.test(n) && !/\d+[.,]\d{2}/.test(name)) return "ignore";
       return "gratuity";
     }
-    if (/^(sales\s*)?tax(\s*\d+(\.\d+)?\s*%)?$/.test(n) || /^(vat|gst|hst|pst)$/.test(n) || /^tax\s+/.test(n)) return "tax";
+    if (/^(sales\s*)?tax(\s*\d+(\.\d+)?\s*%)?$/.test(n) || /^(vat|gst|hst|pst)$/.test(n) || /^tax\s+/.test(n) || /\b(sales\s*tax|tax\s*amount)\b/.test(n)) return "tax";
     if (/^(sub\s*total|subtotal|food(\s*(&|and)\s*bev(erage)?)?|merchandise|net\s*sales)$/.test(n) || /\bsub[\s\-]*total\b/.test(n)) return "subtotal";
-    if (/^(grand\s*)?total$|^amount\s*(due|paid)$|^balance(\s*due)?$|^order\s*total$|^check\s*total$|^to\s*pay$|^please\s*pay$/.test(n)) return "total";
+    if (/\b(grand\s*)?total\b/.test(n) && !/sub[\s\-]*total|subtotal/.test(n)) return "total";
+    if (/\b(amount\s*(due|paid)|amt\s*due|balance(\s*due)?|order\s*total|check\s*total|to\s*pay|please\s*pay)\b/.test(n)) return "total";
 
     return "item";
+  }
+
+  function extractPricedLine(line) {
+    var s = cleanLine(line);
+    var trail = trailingPrice(s);
+    if (trail) return trail;
+    var m = s.match(/^(-?\$?\s*\d{1,4}(?:[,.]\d{3})*[,.]\d{2})\s+(.+)$/);
+    if (m) {
+      var price = parsePriceToken(m[1]);
+      if (price !== null) return { name: cleanLine(m[2]), price: price, raw: s };
+    }
+    m = s.match(/^(-?\$?\s*\d{1,4}(?:[,.]\d{3})*[,.]\d{2})$/);
+    if (m) {
+      price = parsePriceToken(m[1]);
+      if (price !== null) return { name: "", price: price, raw: s };
+    }
+    return null;
+  }
+
+  function normalizeReceiptLines(text) {
+    var raw = String(text || "").split(/\r?\n/);
+    var out = [];
+    var pending = null;
+    var i, line, priced, kind, merged;
+    for (i = 0; i < raw.length; i++) {
+      line = cleanLine(raw[i]);
+      if (!line || /^[\-=*_~.]{3,}$/.test(line)) continue;
+      priced = extractPricedLine(line);
+      if (pending) {
+        if (priced && !priced.name) {
+          out.push(pending + " " + priced.price.toFixed(2));
+          pending = null;
+          continue;
+        }
+        if (priced && classifyName(priced.name) === "item" && !/[a-zA-Z]/.test(priced.name)) {
+          out.push(pending + " " + priced.price.toFixed(2));
+          pending = null;
+          continue;
+        }
+        out.push(pending);
+        pending = null;
+      }
+      if (!priced) {
+        kind = classifyName(line);
+        if (kind === "tax" || kind === "gratuity" || kind === "subtotal" || kind === "total") {
+          pending = line;
+          continue;
+        }
+      }
+      out.push(line);
+    }
+    if (pending) out.push(pending);
+    return out;
   }
 
   function parseQtyName(name) {
@@ -96,7 +157,7 @@
   }
 
   function parseReceipt(text) {
-    var lines = String(text || "").split(/\r?\n/);
+    var lines = normalizeReceiptLines(text);
     var items = [];
     var tax = 0;
     var gratuity = 0;
@@ -112,7 +173,7 @@
       if (!line) continue;
       if (/^[\-=*_~.]{3,}$/.test(line)) continue;
 
-      var parsed = trailingPrice(line);
+      var parsed = extractPricedLine(line);
       if (!parsed) {
         rawLines.push({ line: line, kind: "text" });
         continue;
@@ -196,7 +257,7 @@
 
   function findById(list, id) {
     if (!list) return null;
-    for (var i = 0; i < list.length; i++) if (list[i].id === id) return list[i];
+    for (var i = 0; i < list.length; i++) if (String(list[i].id) === String(id)) return list[i];
     return null;
   }
 
@@ -211,6 +272,8 @@
     }
     if (s.selectedGroupId === undefined) s.selectedGroupId = null;
     if (s.selectedPersonId === undefined) s.selectedPersonId = null;
+    if (s.receiptTotal === undefined) s.receiptTotal = null;
+    if (s.printedTotal === undefined) s.printedTotal = null;
     return s;
   }
 
@@ -219,7 +282,7 @@
   function expandAssignees(assignedTo, people, groups) {
     var peopleSet = {};
     var i, id, g, k, mid;
-    for (i = 0; i < (people || []).length; i++) peopleSet[people[i].id] = true;
+    for (i = 0; i < (people || []).length; i++) peopleSet[String(people[i].id)] = true;
     var personIds = [];
     var personSeen = {};
     var emptyGroups = [];
@@ -233,7 +296,7 @@
         var valid = [];
         for (k = 0; k < (g.memberIds || []).length; k++) {
           mid = g.memberIds[k];
-          if (peopleSet[mid]) valid.push(mid);
+          if (peopleSet[String(mid)]) valid.push(mid);
         }
         if (!valid.length) {
           if (!emptySeen[g.id]) {
@@ -248,9 +311,9 @@
             }
           }
         }
-      } else if (peopleSet[id]) {
-        if (!personSeen[id]) {
-          personSeen[id] = true;
+      } else if (peopleSet[String(id)]) {
+        if (!personSeen[String(id)]) {
+          personSeen[String(id)] = true;
           personIds.push(id);
         }
       } else {
@@ -270,16 +333,33 @@
     for (i = 0; i < items.length; i++) subtotal += Number(items[i].price) || 0;
     subtotal = money(subtotal);
 
-    var tip;
-    if (state.gratuityOnReceipt) {
-      tip = money(Number(state.receiptGrat) || 0);
-    } else if (state.tipAmount != null && state.tipAmount !== "" && state.customTipAmount) {
-      tip = money(Number(state.tipAmount) || 0);
-    } else {
-      tip = money(subtotal * (Number(state.tipPercent) || 0) / 100);
+    function optionalMoney(v) {
+      if (v == null || v === "") return null;
+      var n = Number(v);
+      if (!isFinite(n)) return null;
+      return money(n);
     }
 
-    var grand = money(subtotal + taxAmt + tip);
+    var receiptTotal = optionalMoney(state.receiptTotal);
+    var printedTotal = optionalMoney(state.printedTotal);
+    var tip;
+    var grand;
+    // A set receipt/printed total is the source of truth for the grand.
+    // Never add an extra 20% on top of it. The gap vs. item subtotal
+    // (tax + gratuity + fees) is prorated by item share.
+    if (receiptTotal != null) {
+      grand = receiptTotal;
+      tip = money(grand - subtotal - taxAmt);
+    } else if (state.gratuityOnReceipt) {
+      tip = money(Number(state.receiptGrat) || 0);
+      grand = money(subtotal + taxAmt + tip);
+    } else if (state.tipAmount != null && state.tipAmount !== "" && state.customTipAmount) {
+      tip = money(Number(state.tipAmount) || 0);
+      grand = money(subtotal + taxAmt + tip);
+    } else {
+      tip = money(subtotal * (Number(state.tipPercent) || 0) / 100);
+      grand = money(subtotal + taxAmt + tip);
+    }
 
     var results = people.map(function (p) {
       return { id: p.id, name: p.name, itemTotal: 0, lines: [] };
@@ -430,17 +510,17 @@
     }
 
     var peopleById = {};
-    for (i = 0; i < peopleOut.length; i++) peopleById[peopleOut[i].id] = peopleOut[i];
+    for (i = 0; i < peopleOut.length; i++) peopleById[String(peopleOut[i].id)] = peopleOut[i];
     var inGroup = {};
     var groupRows = [];
     for (i = 0; i < groups.length; i++) {
       var g = groups[i];
       var members = [];
       for (j = 0; j < (g.memberIds || []).length; j++) {
-        var mem = peopleById[g.memberIds[j]];
+        var mem = peopleById[String(g.memberIds[j])];
         if (mem) {
           members.push(mem);
-          inGroup[mem.id] = true;
+          inGroup[String(mem.id)] = true;
         }
       }
       var gItem = 0, gTax = 0, gTip = 0, gTotal = 0, gLines = [];
@@ -463,6 +543,7 @@
         id: g.id,
         name: g.name,
         count: members.length,
+        memberIds: (g.memberIds || []).slice(),
         members: members,
         lines: gLines,
         itemTotal: money(gItem),
@@ -471,13 +552,16 @@
         total: money(gTotal)
       });
     }
-    var solos = peopleOut.filter(function (p) { return !inGroup[p.id]; });
+    var solos = peopleOut.filter(function (p) { return !inGroup[String(p.id)]; });
 
     return {
       subtotal: subtotal,
       tax: taxAmt,
       tip: tip,
       grand: grand,
+      receiptTotal: receiptTotal,
+      printedTotal: printedTotal,
+      totalMismatch: printedTotal != null && Math.abs(grand - printedTotal) > 0.009,
       people: peopleOut,
       groups: groupRows,
       solos: solos,
@@ -505,8 +589,13 @@
     var view = opts.view || "person";
     var useGroups = view === "group" && split.groups && split.groups.length;
     if (useGroups) {
+      var groupedIds = {};
       for (var gi = 0; gi < split.groups.length; gi++) {
         var gr = split.groups[gi];
+        var mids = gr.memberIds || [];
+        for (var mj = 0; mj < mids.length; mj++) groupedIds[String(mids[mj])] = true;
+        var mems = gr.members || [];
+        for (mj = 0; mj < mems.length; mj++) groupedIds[String(mems[mj].id)] = true;
         if (gr.itemTotal === 0 && gr.total === 0) continue;
         var glabel = gr.count ? gr.name + " (" + gr.count + ")" : gr.name;
         lines.push(glabel + ": " + formatMoney(gr.total));
@@ -514,6 +603,7 @@
       var solos = split.solos || [];
       for (var si = 0; si < solos.length; si++) {
         var sp = solos[si];
+        if (groupedIds[String(sp.id)]) continue;
         if (sp.itemTotal === 0 && sp.total === 0) continue;
         lines.push(sp.name + ": " + formatMoney(sp.total));
       }
@@ -538,6 +628,62 @@
       lines.push("Venmo: " + opts.venmo);
     }
     return lines.join("\n");
+  }
+
+  function mergeLines(lines) {
+    var map = {};
+    var order = [];
+    for (var i = 0; i < (lines || []).length; i++) {
+      var ln = lines[i];
+      var key = String(ln.name || "") + "\0" + String(ln.among || 1) + "\0" + (ln.split ? "1" : "0");
+      if (!map[key]) {
+        map[key] = { name: ln.name, share: 0, split: !!ln.split, among: ln.among || 1 };
+        order.push(key);
+      }
+      map[key].share += Number(ln.share) || 0;
+    }
+    return order.map(function (k) {
+      var row = map[k];
+      row.share = money(row.share);
+      return row;
+    });
+  }
+
+  function buildSmsText(entity, opts) {
+    opts = opts || {};
+    var lines = [];
+    var title = entity && entity.name ? String(entity.name) : "";
+    if (entity && entity.count) title += " (" + entity.count + ")";
+    lines.push(title);
+    if (entity && entity.members && entity.members.length) {
+      lines.push(entity.members.map(function (m) { return m.name; }).join(", "));
+    }
+    lines.push("");
+    var itemLines = mergeLines((entity && entity.lines) || []);
+    for (var i = 0; i < itemLines.length; i++) {
+      var ln = itemLines[i];
+      var tag = ln.split && ln.among > 1 ? " (\u00f7" + ln.among + ")" : "";
+      lines.push(ln.name + tag + "  " + formatMoney(ln.share));
+    }
+    if (itemLines.length) lines.push("");
+    lines.push("Items: " + formatMoney(entity && entity.itemTotal));
+    lines.push("Tax: " + formatMoney(entity && entity.taxShare));
+    lines.push("Tip/fees: " + formatMoney(entity && entity.tipShare));
+    lines.push("Total: " + formatMoney(entity && entity.total));
+    if (opts.venmoUrl) {
+      lines.push("");
+      lines.push("Venmo: " + opts.venmoUrl);
+    } else if (opts.venmo) {
+      lines.push("");
+      lines.push("Venmo: @" + String(opts.venmo).replace(/^@/, ""));
+    }
+    return lines.join("\n");
+  }
+
+  function smsHref(body, phone) {
+    var num = String(phone || "").replace(/[^\d+]/g, "");
+    // iOS-safe composer: sms:?&body=  or  sms:<number>?&body=
+    return (num ? "sms:" + num : "sms:") + "?&body=" + encodeURIComponent(body || "");
   }
 
   function splitIntoUnits(item) {
@@ -574,11 +720,16 @@
     parseQtyName: parseQtyName,
     classifyName: classifyName,
     trailingPrice: trailingPrice,
+    extractPricedLine: extractPricedLine,
+    normalizeReceiptLines: normalizeReceiptLines,
     computeSplit: computeSplit,
     formatMoney: formatMoney,
     buildShareText: buildShareText,
     largestRemainder: largestRemainder,
     splitIntoUnits: splitIntoUnits,
+    mergeLines: mergeLines,
+    buildSmsText: buildSmsText,
+    smsHref: smsHref,
     expandAssignees: expandAssignees,
     migrateState: migrateState,
     findById: findById

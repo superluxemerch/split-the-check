@@ -344,5 +344,155 @@ const kept = P.migrateState({ people: [], groups: [{ id: "g1", name: "Pitts", me
 assert(kept.totalsView === "person", "migrate keeps an explicit person view");
 
 
+
+console.log("\nReceipt total + group regression");
+
+// Stacked label / amount lines and a real "Gratuity 20%" charge (not a tip guide)
+const stacked = `
+House Burger           17.00
+Pitcher IPA            24.00
+Subtotal
+389.40
+Tax
+0.00
+Gratuity 20%
+25.96
+Total
+415.36
+Thank you
+`;
+const pr = P.parseReceipt(stacked);
+assert(pr.foundGrat, "stacked receipt detected gratuity");
+nearly(pr.gratuity, 25.96, "stacked gratuity 25.96");
+nearly(pr.total, 415.36, "stacked total 415.36");
+nearly(pr.subtotal, 389.40, "stacked subtotal 389.40");
+assert(!pr.items.some((i) => /subtotal|tax|grat|total/i.test(i.name)), "summary lines not items: " + JSON.stringify(pr.items));
+assert(P.classifyName("Gratuity 20%") === "gratuity", "Gratuity 20% is a charge, not a tip guide");
+assert(P.classifyName("Suggested Tip 20%") === "ignore", "suggested tip still ignored");
+
+// If someone leaves tipPercent at 20 but sets the receipt total, do NOT add 20% on top
+const noDouble = P.computeSplit({
+  items: [{ name: "Food", price: 389.40, assignedTo: ["p1"] }],
+  people: people(1),
+  tax: 0,
+  tipPercent: 20,
+  gratuityOnReceipt: true,
+  receiptGrat: 25.96,
+  receiptTotal: 415.36,
+  printedTotal: 415.36
+});
+centsEqual(noDouble.grand, 415.36, "receipt total drives grand, no extra 20%");
+centsEqual(noDouble.tip, 25.96, "tip/fees are the gap to the receipt total");
+assert(!noDouble.totalMismatch, "no mismatch when grand equals printed total");
+
+const mismatch = P.computeSplit({
+  items: [{ name: "Food", price: 389.40, assignedTo: ["p1"] }],
+  people: people(1),
+  tax: 0,
+  tipPercent: 20,
+  printedTotal: 415.36
+});
+nearly(mismatch.grand, 389.40 + 77.88, "without receipt total, 20% still applies");
+assert(mismatch.totalMismatch, "warns when grand differs from printed total");
+
+// The dinner check: three groups, items 389.40, receipt 415.36 grat included
+const party11 = people(11);
+const pittsG = { id: "g-pitts", name: "Pitts", memberIds: ["p1", "p2", "p3", "p4"] };
+const behrendsG = { id: "g-behrends", name: "Behrends", memberIds: ["p5", "p6", "p7"] };
+const richardsonsG = { id: "g-richardsons", name: "Richardsons", memberIds: ["p8", "p9", "p10", "p11"] };
+const dinner = P.computeSplit({
+  items: [
+    { name: "Pitts dishes", price: 145.20, assignedTo: ["g-pitts"] },
+    { name: "Behrends dishes", price: 95.40, assignedTo: ["g-behrends"] },
+    { name: "Richardsons dishes", price: 148.80, assignedTo: ["g-richardsons"] }
+  ],
+  people: party11,
+  groups: [pittsG, behrendsG, richardsonsG],
+  tax: 0,
+  tipPercent: 20,
+  gratuityOnReceipt: true,
+  receiptGrat: 25.96,
+  receiptTotal: 415.36,
+  printedTotal: 415.36
+});
+nearly(dinner.subtotal, 389.40, "dinner items 389.40");
+centsEqual(dinner.grand, 415.36, "dinner grand locked to 415.36");
+const pg = dinner.groups.find((g) => g.id === "g-pitts");
+const bg = dinner.groups.find((g) => g.id === "g-behrends");
+const rg = dinner.groups.find((g) => g.id === "g-richardsons");
+centsEqual(pg.itemTotal, 145.20, "Pitts items 145.20");
+centsEqual(bg.itemTotal, 95.40, "Behrends items 95.40");
+centsEqual(rg.itemTotal, 148.80, "Richardsons items 148.80");
+centsEqual(pg.total, 154.88, "Pitts $154.88 includes fees");
+centsEqual(bg.total, 101.76, "Behrends $101.76 includes fees");
+centsEqual(rg.total, 158.72, "Richardsons $158.72 includes fees");
+assert(P.toCents(pg.total) + P.toCents(bg.total) + P.toCents(rg.total) === P.toCents(415.36), "three groups sum to $415.36");
+assert(P.toCents(pg.members.reduce((s, m) => s + m.total, 0)) === P.toCents(pg.total), "Pitts = members");
+assert(P.toCents(bg.members.reduce((s, m) => s + m.total, 0)) === P.toCents(bg.total), "Behrends = members");
+assert(P.toCents(rg.members.reduce((s, m) => s + m.total, 0)) === P.toCents(rg.total), "Richardsons = members");
+assert(dinner.solos.length === 0, "no solos when everyone is in a group, got " + dinner.solos.map((s) => s.name).join(","));
+const dinnerShare = P.buildShareText(dinner, { view: "group", gratuityOnReceipt: true });
+assert(/Pitts \(4\): \$154\.88/.test(dinnerShare), "share Pitts (4): $154.88\n" + dinnerShare);
+assert(/Behrends \(3\): \$101\.76/.test(dinnerShare), "share Behrends (3): $101.76");
+assert(/Richardsons \(4\): \$158\.72/.test(dinnerShare), "share Richardsons (4): $158.72");
+assert(!/\bP\d+:/.test(dinnerShare), "share has no individual P-lines:\n" + dinnerShare);
+assert(/Grand: \$415\.36/.test(dinnerShare), "share grand 415.36");
+assert(!/467\.28/.test(dinnerShare), "share does not show the doubled-tip grand");
+
+
+
+console.log("\nSMS body");
+
+const smsPerson = P.buildSmsText({
+  name: "Jon",
+  lines: [
+    { name: "Burger", share: 17, split: false, among: 1 },
+    { name: "Pitcher IPA", share: 6, split: true, among: 4 }
+  ],
+  itemTotal: 23,
+  taxShare: 0,
+  tipShare: 1.53,
+  total: 24.53
+}, { venmoUrl: "https://venmo.com/?txn=pay&recipients=jon&amount=24.53&note=Dinner" });
+assert(/^Jon\n/.test(smsPerson), "sms starts with name");
+assert(/Burger  \$17\.00/.test(smsPerson), "sms has burger line");
+assert(/Pitcher IPA \(\u00f74\)  \$6\.00/.test(smsPerson) || /Pitcher IPA \(÷4\)  \$6\.00/.test(smsPerson), "sms has split fraction: " + smsPerson);
+assert(/Items: \$23\.00/.test(smsPerson), "sms items");
+assert(/Tax: \$0\.00/.test(smsPerson), "sms tax");
+assert(/Tip\/fees: \$1\.53/.test(smsPerson), "sms tip/fees");
+assert(/Total: \$24\.53/.test(smsPerson), "sms total");
+assert(/Venmo: https:\/\/venmo.com\//.test(smsPerson), "sms venmo link");
+
+const smsGroup = P.buildSmsText({
+  name: "Pitts",
+  count: 4,
+  members: [{ name: "P1" }, { name: "P2" }, { name: "P3" }, { name: "P4" }],
+  lines: [
+    { name: "Pitts dishes", share: 36.30, split: true, among: 4 },
+    { name: "Pitts dishes", share: 36.30, split: true, among: 4 },
+    { name: "Pitts dishes", share: 36.30, split: true, among: 4 },
+    { name: "Pitts dishes", share: 36.30, split: true, among: 4 }
+  ],
+  itemTotal: 145.20,
+  taxShare: 0,
+  tipShare: 9.68,
+  total: 154.88
+}, { venmo: "jonpitt" });
+assert(/Pitts \(4\)/.test(smsGroup), "group sms title includes count");
+assert(/P1, P2, P3, P4/.test(smsGroup), "group sms lists members");
+assert((smsGroup.match(/Pitts dishes/g) || []).length === 1, "merged duplicate member lines");
+assert(/Pitts dishes \(\u00f74\)  \$145\.20/.test(smsGroup) || /Pitts dishes \(÷4\)  \$145\.20/.test(smsGroup), "merged line amount $145.20: " + smsGroup);
+assert(/Total: \$154\.88/.test(smsGroup), "group sms total 154.88");
+assert(/Venmo: @jonpitt/.test(smsGroup), "group sms venmo handle");
+
+const href = P.smsHref("Pitts (4)\nTotal: $154.88", "");
+assert(href.indexOf("sms:?&body=") === 0, "ios-safe sms href without number: " + href);
+assert(href.indexOf(encodeURIComponent("Total: $154.88")) !== -1, "body is encoded");
+const hrefN = P.smsHref("Hi", "(480) 234-9247");
+assert(hrefN.indexOf("sms:4802349247?&body=") === 0, "sms href with cleaned number: " + hrefN);
+const hrefPlus = P.smsHref("Hi", "+14802349247");
+assert(hrefPlus.indexOf("sms:+14802349247?&body=") === 0, "keeps leading plus: " + hrefPlus);
+
+
 console.log("\n" + passed + " passed, " + failed + " failed");
 process.exit(failed ? 1 : 0);

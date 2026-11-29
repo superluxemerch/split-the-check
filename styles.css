@@ -524,3 +524,35 @@ details summary {
   overflow-y: auto;
   -webkit-overflow-scrolling: touch;
 }
+
+.warn-loud {
+  background: #6a1010;
+  color: #ffffff;
+  border: 3px solid #ff6b6b;
+  border-radius: 14px;
+  padding: 16px 18px;
+  margin: 0 0 16px;
+  font-size: 1.2rem;
+  font-weight: 700;
+  line-height: 1.35;
+}
+
+.btn-text {
+  background: #ffffff;
+  color: #121212;
+  border: 3px solid #ffb74a;
+  font-size: 1.35rem;
+  font-weight: 700;
+  min-height: 60px;
+  margin-top: 12px;
+  text-decoration: none;
+  letter-spacing: 0.02em;
+}
+.btn-text:active { background: #ffb74a; }
+
+.ver {
+  text-align: center;
+  color: #777;
+  font-size: 0.85rem;
+  margin: 20px 0 0;
+}
